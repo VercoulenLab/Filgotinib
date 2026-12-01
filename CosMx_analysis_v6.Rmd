@@ -1,0 +1,4983 @@
+---
+title: "CosMx_analysis_v6"
+author: "Evelien Floor"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Before we start
+```{r setup, include=FALSE}
+library(Seurat)
+library(ggplot2)
+library(patchwork)
+library(SeuratWrappers)
+library(batchelor)
+library(anndata)
+library(jsonlite)
+library(readr)
+library(DESeq2)
+library(VennDiagram)
+library(InSituType)
+library(reshape2)
+library(data.table)
+library(Matrix)
+library(RANN)
+library(forcats)
+library(sf)
+library(tidyr)
+library(RColorBrewer)
+library(fgsea)
+library(scrubletR)
+library(spatstat)
+library(pheatmap)
+library(scran)
+library(reticulate)
+library(stringr)
+library(ggrepel)
+library(edgeR)
+library(CellChat)
+library(circlize)
+library(GSVA)
+library(ggpubr) 
+library(viridis)
+library(SingleCellExperiment)
+library(scuttle)
+library(S4Vectors)
+library(imcRtools)
+#library(InSituCor) 
+library(HieraType)
+library(scPearsonPCA)
+library(smiDE) 
+library(zellkonverter)
+library(harmony)
+library(rstatix)
+library(ggnewscale)
+library(ggh4x)
+library(colorspace)
+library(scales)
+library(tibble)
+library(dplyr)
+library(msigdbr)
+library(CellularNeighborhoods)
+
+out_dir_figs <- "/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/figures/"
+out_dir_files <- "/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/files/"
+
+# load FastReseg-adjusted data:
+fastreseg_counts_file <- file.path(out_dir_files, "2026-09-16_103506_counts.RDS")
+fastreseg_metadata_file <- file.path(out_dir_files, "2026-09-16_103506_metadata_final.RDS")
+#metadata_file <- file.path(out_dir_files, "metadata_with_novae.rds")
+xy_file <- file.path(out_dir_files, "xy.RDS")
+
+counts <- readRDS(fastreseg_counts_file)
+metadata <- readRDS(fastreseg_metadata_file)
+#metadata <- readRDS(metadata_file)
+xy <- readRDS(xy_file)
+
+# Collapse detailed T-cell labels before downstream analyses.
+collapse_tcell_celltypes <- function(x) {
+  x_chr <- as.character(x)
+  dplyr::case_when(
+    stringr::str_detect(stringr::str_to_lower(x_chr), "cd4") ~ "CD4+ T cells",
+    stringr::str_detect(stringr::str_to_lower(x_chr), "cd8") ~ "CD8+ T cells",
+    stringr::str_detect(stringr::str_to_lower(x_chr), "iga.*plasma") ~ "IgA plasma cells",
+    stringr::str_detect(stringr::str_to_lower(x_chr), "igg.*plasma") ~ "IgG plasma cells",
+    x_chr %in% c("mast", "Mast cell") ~ "Mast cell",
+    x_chr == "Unresolved / low specificity cells" ~ "Unknown",
+    TRUE ~ x_chr
+  )
+}
+
+apply_cosmx_celltype_labels <- function(df) {
+  if ("celltype" %in% colnames(df)) {
+    if (!"celltype_original" %in% colnames(df)) {
+      df$celltype_original <- df$celltype
+    }
+    df$celltype <- collapse_tcell_celltypes(df$celltype)
+  }
+  if ("celltype_fine" %in% colnames(df)) {
+    if (!"celltype_fine_original" %in% colnames(df)) {
+      df$celltype_fine_original <- df$celltype_fine
+    }
+    df$celltype_fine <- collapse_tcell_celltypes(df$celltype_fine)
+  }
+  df
+}
+
+metadata <- apply_cosmx_celltype_labels(metadata)
+
+# Keep Novae domains, but replace cell labels/count QC with FastReseg-adjusted values.
+fastreseg_cols_for_novae <- metadata %>%
+  dplyr::select(
+    dplyr::any_of(c(
+      "cell",
+      "celltype", "celltype_original",
+      "celltype_fine", "celltype_fine_original", "celltype_broad",
+      "hieratype_call", "merged", "clust", "Leiden",
+      "nCount_RNA", "nFeature_RNA",
+      "nCount_RNA_fastreseg", "nFeature_RNA_fastreseg",
+      "nCount_RNA_original", "nFeature_RNA_original",
+      "fastreseg_parent_cell", "fastreseg_is_child_cell", "flag_missing_xy"
+    ))
+  )
+
+if (!all(metadata$cell %in% rownames(counts))) {
+  stop("Not all FastReseg metadata cells are present in the FastReseg count matrix rownames.")
+}
+counts <- counts[metadata$cell, , drop = FALSE]
+
+# get normalized data if desired:
+scale_row <- mean(metadata$nCount_RNA, na.rm = TRUE) / metadata$nCount_RNA
+norm <- counts
+norm@x <- norm@x * scale_row[norm@i + 1L]
+
+# Load response metadata
+setwd("/hpc/shared/sign_vercoulen/efloor/CosMx/")
+anno37 <- read.csv("annotationsTMA_037.csv", sep = ";")
+anno38 <- read.csv("annotationsTMA_038.csv", sep = ";")
+
+# Add sample identifier (optional but recommended)
+anno37$sample_id <- "TMA037"
+anno38$sample_id <- "TMA038"
+
+# Combine
+anno <- bind_rows(anno37, anno38)
+rm(anno37, anno38)
+
+# Add IMC metadata to CosMx metadata
+metadata <- metadata %>%
+  left_join(
+    anno %>%
+      select(
+        sample_id,
+        FOVs,
+        ROINumber,
+        PatientID,
+        Status,
+        Nancy,
+        Week,
+        Location
+      ),
+    by = c(
+      "sample_id" = "sample_id",
+      "fov" = "FOVs",
+      "PatientID" = "PatientID"
+    )
+  )
+
+metadata <- metadata %>%
+  mutate(
+    Response.merged = case_when(
+      Status == "Partial responder" ~ "Responder",
+      TRUE ~ as.character(Status)),
+    Response.merged = factor(Response.merged, levels = c("Healthy control", "Non-responder", "Responder")))
+
+metadata <- metadata %>%
+  mutate(
+    Nancy.merged = case_when(
+      Nancy %in% c(0, 1) ~ "Uninflamed",
+      Nancy %in% c(2, 3, 4) ~ "Inflamed",
+      TRUE                   ~ NA_character_
+    ))
+
+metadata <- metadata %>%
+  mutate(
+    ID.simple = str_sub(str_extract(PatientID, "\\d+"), -3))
+
+clean.cosmx.celltype <- c(
+  "Unresolved / low-specificity cells" = "Unresolved",
+  "Absorptive colonocytes" = "Absorptive colonocytes",
+  "bcell" = "B cells",
+  "CD4+ T cells" = "CD4+ T cells",
+  "CD8+ T cells" = "CD8+ T cells",
+  "dendritic" = "Dendritic cells",
+  "Endothelial / perivascular cells" = "Endothelial / perivascular cells",
+  "Enteroendocrine cells" = "Enteroendocrine cells",
+  "Fibroblasts" = "Fibroblasts",
+  "Goblet cells" = "Goblet cells",
+  "IgA plasma cells, lambda-biased" = "IgA+ plasma cells, lambda-biased",
+  "IgA plasma cells, kappa-biased" = "IgA+ plasma cells, kappa-biased",
+  "IgG plasma cells" = "IgG+ plasma cells",
+  "IgA plasma cells" = "IgA+ plasma cells",
+  "Inflammatory epithelial cells" = "Inflammatory epithelial cells",
+  "macrophage" = "Macrophages",
+  "Mast cell" = "Mast cells",
+  "Mature absorptive colonocytes" = "Mature absorptive colonocytes",
+  "Cycling epithelial cells" = "Cycling epithelial cells",
+  "monocyte" = "Monocytes",
+  "neutrophil" = "Neutrophils",
+  "nk" = "NK cells",
+  "Regenerative crypt epithelial cells" = "Regenerative crypt epithelial cells",
+  "Smooth muscle cells" = "Smooth muscle cells",
+  "M cells" = "M cells",
+  "CCL23+ inflammatory myeloid cells" = "M cells"
+)
+
+metadata <- metadata %>%
+  mutate(
+    celltype = case_when(
+      celltype %in% c("mast","Mast cell") ~ "Mast cell",
+      TRUE ~ as.character(celltype)
+    ),
+    celltype_clean = recode(
+      celltype,
+      !!!clean.cosmx.celltype,
+      .default = celltype
+    )
+  )
+
+
+## Load polygons if not already loaded
+setwd("/hpc/shared/sign_vercoulen/efloor/CosMx/")
+polygons37 <- fread("TMA037-polygons.csv.gz")
+polygons38 <- fread("TMA038-polygons.csv.gz")
+
+polygons <- rbind(polygons37, polygons38)
+rm(polygons37, polygons38)
+
+# Colors
+annotation_colors <- list(
+  Nancy.merged = c(
+    "Uninflamed" = "#06d6a0",
+    "Inflamed" = "#ef476f"
+  ),
+   Response.merged = c(
+    "Responder" = "#1E88E5",
+    "Non-responder" = "#D81B60",
+    "Healthy control" ="#009E73"
+  ),
+  ID.simple = c(
+    #Healthy control
+    "164"= "#E08B00",
+    "102"= "#AFA100",
+    "163"= "#5BB300",
+    "162"= "#00B4EF",
+    "099"= "#7997FF",
+    "101"= "#DC71FA",
+    "165"= "#FF6C90",
+    #Responder
+    "013" = "#E08B00",
+    "024" = "#AFA100",
+    "047" = "#5BB300",
+    "057" = "#00C0B8",
+    "015" = "#00B4EF",
+    "041" = "#7997FF",
+    "008" = "#DC71FA",
+    "006" = "#FF6C90",
+    #Partial responder
+    "052" = "#00BE6C",
+    "029" = "#F8766D",
+    "011" = "#dedbd2",
+    "022" = "#9b5de5",
+    #Non-responder
+    "030" = "#E08B00",
+    "046" = "#AFA100",
+    "059" = "#5BB300",
+    "053" = "#00BE6C",
+    "034" = "#00C0B8",
+    "025" = "#00B4EF",
+    "037" = "#7997FF",
+    "039" = "#DC71FA",
+    "144" = "#FF6C90"
+    ))
+
+```
+# Pairing
+```{r}
+#### CosMx pairing framework ####
+pair_spec <- tibble::tribble(
+  ~pair_type,      ~response_merged, ~baseline_week, ~baseline_nancy, ~followup_week, ~group_baseline,    ~group_followup,
+  "Responder",     "Responder",      "0",            "Inflamed",      "24",           "Responder W0",     "Responder W24",
+  "Non-responder", "Non-responder",  "0",            "Inflamed",      "TF",           "Non-responder W0", "Non-responder TF"
+)
+
+build_pair_manifest <- function(df, class_value, spec = pair_spec) {
+  df <- df %>%
+    mutate(Week = as.character(Week)) %>%
+    filter(Class == class_value)
+
+  purrr::pmap_dfr(spec, function(pair_type, response_merged, baseline_week, baseline_nancy,
+                                 followup_week, group_baseline, group_followup) {
+    df %>%
+      filter(
+        Response.merged == response_merged,
+        !is.na(Pair),
+        (Week == baseline_week & Nancy.merged == baseline_nancy) | Week == followup_week
+      ) %>%
+      distinct(Pair, Week) %>%
+      group_by(Pair) %>%
+      summarise(
+        has_base = any(Week == baseline_week),
+        has_fu = any(Week == followup_week),
+        .groups = "drop"
+      ) %>%
+      filter(has_base & has_fu) %>%
+      transmute(
+        Class = class_value,
+        pair_type = pair_type,
+        Pair = as.character(Pair)
+      )
+  })
+}
+
+# IMPORTANT:
+# - ALL relevant patients are retained.
+# - PairID is populated ONLY for true longitudinal patient x location pairs.
+# - BioUnitID is patient x location x group for everyone.
+# - FOVs are technical/spatial subdivisions and are collapsed within ROINumber first.
+attach_groups_and_units <- function(df, class_value, manifest, spec = pair_spec) {
+  df <- df %>%
+    mutate(
+      Week = as.character(Week),
+      Pair = as.character(Pair),
+      ROINumber = as.character(ROINumber)
+    ) %>%
+    filter(Class == class_value) %>%
+    left_join(
+      manifest %>%
+        distinct(Class, Pair) %>%
+        mutate(is_paired_pair = TRUE),
+      by = c("Class", "Pair")
+    ) %>%
+    mutate(
+      is_paired_pair = coalesce(is_paired_pair, FALSE),
+
+      Group = case_when(
+        Response.merged == "Healthy control" ~ "Healthy control",
+        Response.merged == "Responder" & Week == "0" & Nancy.merged == "Inflamed" ~ "Responder W0",
+        Response.merged == "Responder" & Week == "24" ~ "Responder W24",
+        Response.merged == "Non-responder" & Week == "0" & Nancy.merged == "Inflamed" ~ "Non-responder W0",
+        Response.merged == "Non-responder" & Week == "TF" ~ "Non-responder TF",
+        TRUE ~ NA_character_
+      ),
+
+      PairID = if_else(is_paired_pair, Pair, NA_character_),
+
+      ID.simple = as.character(ID.simple),
+      ID.simple = if_else(
+        is.na(ID.simple),
+        NA_character_,
+        formatC(as.integer(ID.simple), width = 3, flag = "0")
+      ),
+
+      BioUnitID = paste(ID.simple, Location, Group, sep = "_")
+    ) %>%
+    filter(!is.na(Group))
+
+  df
+}
+
+#### Prepare CosMx metadata ####
+
+metadata_cosmx <- metadata %>%
+  mutate(
+    Week = as.character(Week),
+    Location = as.character(Location),
+    ROINumber = as.character(ROINumber),
+    fov = as.integer(fov),
+
+    ID.simple = as.character(ID.simple),
+    ID.simple = if_else(
+      is.na(ID.simple),
+      NA_character_,
+      formatC(as.integer(ID.simple), width = 3, flag = "0")
+    ),
+
+    # longitudinal pairing is patient x anatomical location
+    Pair = paste(ID.simple, Location, sep = "_"),
+
+    Class = "ALL"
+  )
+
+pair_manifest_cosmx <- build_pair_manifest(
+  metadata_cosmx,
+  class_value = "ALL"
+)
+
+metadata_cosmx_grouped <- attach_groups_and_units(
+  metadata_cosmx,
+  class_value = "ALL",
+  manifest = pair_manifest_cosmx
+) %>%
+  mutate(
+    Group = factor(Group, levels = c(
+      "Non-responder W0","Non-responder TF",
+      "Responder W0","Responder W24",
+      "Healthy control"
+    ))
+  )
+
+#### Generic CosMx FOV -> biopsy -> biological-sample summariser ####
+make_plot_df_from_wide_cosmx <- function(
+  df_grouped,
+  value_cols,
+  feature_recode = NULL,
+  feature_keep = NULL,
+  summary_fun = median
+) {
+  out <- df_grouped %>%
+    pivot_longer(
+      all_of(value_cols),
+      names_to = "Feature_raw",
+      values_to = "Value"
+    ) %>%
+    mutate(
+      Feature = if(is.null(feature_recode)) {
+        Feature_raw
+      } else {
+        recode(Feature_raw, !!!feature_recode)
+      }
+    )
+
+  if(!is.null(feature_keep)) {
+    out <- out %>%
+      filter(Feature %in% feature_keep)
+  }
+
+  # 1. summarize within FOV
+  # 2. summarize FOVs within the same biopsy (ROINumber)
+  # 3. summarize biopsies within patient x location x group
+  out %>%
+    group_by(
+      Group, Feature, Feature_raw,
+      BioUnitID, PairID,
+      ID.simple, Location,
+      ROINumber, fov
+    ) %>%
+    summarise(
+      FOV_value = summary_fun(Value, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+
+    group_by(
+      Group, Feature, Feature_raw,
+      BioUnitID, PairID,
+      ID.simple, Location,
+      ROINumber
+    ) %>%
+    summarise(
+      ROI_value = median(FOV_value, na.rm = TRUE),
+      n_FOV = n_distinct(fov),
+      .groups = "drop"
+    ) %>%
+
+    group_by(
+      Group, Feature, Feature_raw,
+      BioUnitID, PairID,
+      ID.simple, Location
+    ) %>%
+    summarise(
+      Value = median(ROI_value, na.rm = TRUE),
+      n_ROI = n_distinct(ROINumber),
+      n_FOV = sum(n_FOV),
+      .groups = "drop"
+    )
+}
+
+#### Group settings ####
+group_levels <- c(
+  "Non-responder W0","Non-responder TF",
+  "Responder W0","Responder W24",
+  "Healthy control"
+)
+
+group_cols <- c(
+  "Responder W0" = unname(annotation_colors$Response.merged["Responder"]),
+  "Responder W24" = colorspace::lighten(
+    unname(annotation_colors$Response.merged["Responder"]),
+    0.5
+  ),
+  "Non-responder W0" = unname(annotation_colors$Response.merged["Non-responder"]),
+  "Non-responder TF" = colorspace::lighten(
+    unname(annotation_colors$Response.merged["Non-responder"]),
+    0.5
+  ),
+  "Healthy control" = unname(annotation_colors$Response.merged["Healthy control"])
+)
+```
+# Figure (S)2
+```{r}
+#### Figure 2E - CosMx UMAP celltypes ####
+setwd("/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/files")
+umapobj <- readRDS("umapobj.RDS")
+set.seed(123)
+
+# Clean celltype names
+clean.cosmx.celltype <- c(
+  "Unresolved / low-specificity cells" = "Unresolved",
+  "Absorptive colonocytes" = "Absorptive colonocytes",
+  "bcell" = "B cells",
+  "CD4+ T cells" = "CD4+ T cells",
+  "CD8+ T cells" = "CD8+ T cells",
+  "dendritic" = "Dendritic cells",
+  "Endothelial / perivascular cells" = "Endothelial / perivascular cells",
+  "Enteroendocrine cells" = "Enteroendocrine cells",
+  "Fibroblasts" = "Fibroblasts",
+  "Goblet cells" = "Goblet cells",
+  "IgA plasma cells, lambda-biased" = "IgA+ plasma cells, lambda-biased",
+  "IgA plasma cells, kappa-biased" = "IgA+ plasma cells, kappa-biased",
+  "IgG plasma cells" = "IgG+ plasma cells",
+  "IgA plasma cells" = "IgA+ plasma cells",
+  "Inflammatory epithelial cells" = "Inflammatory epithelial cells",
+  "macrophage" = "Macrophages",
+  "Mast cell" = "Mast cells",
+  "Mature absorptive colonocytes" = "Mature absorptive colonocytes",
+  "Cycling epithelial cells" = "Cycling epithelial cells",
+  "monocyte" = "Monocytes",
+  "neutrophil" = "Neutrophils",
+  "nk" = "NK cells",
+  "Regenerative crypt epithelial cells" = "Regenerative crypt epithelial cells",
+  "Smooth muscle cells" = "Smooth muscle cells",
+  "M cells" = "M cells",
+  "CCL23+ inflammatory myeloid cells" = "M cells"
+)
+
+# Extract UMAP coordinates and metadata
+umap_df <- as.data.frame(umapobj$ump@cell.embeddings) %>%
+  tibble::rownames_to_column("cell") %>%
+  left_join(
+    metadata %>%
+      select(
+        cell, celltype, hieratype_call, PatientID,
+        Response.merged, Week, Location, qcCellsPassed
+      ) %>%
+      distinct(cell, .keep_all = TRUE),
+    by = "cell"
+  ) %>%
+  filter(
+    qcCellsPassed,
+    !is.na(celltype),
+    !celltype %in% c("Unresolved / low-specificity cells", "Unresolved")
+  ) %>%
+  mutate(
+    celltype = case_when(
+      celltype %in% c("mast", "Mast cell") ~ "Mast cell",
+      TRUE ~ celltype
+    ),
+    celltype_clean = recode(
+      celltype,
+      !!!clean.cosmx.celltype,
+      .default = celltype
+    )
+  )
+
+# Label positions from all retained cells
+umap_labels <- umap_df %>%
+  group_by(celltype, celltype_clean) %>%
+  summarise(
+    UMAP_1 = median(UMAP_1, na.rm = TRUE),
+    UMAP_2 = median(UMAP_2, na.rm = TRUE),
+    n_cells = n(),
+    .groups = "drop"
+  )
+
+# Downsample for plotting
+n_plot_per_celltype <- 10000
+
+umap_plot_df <- umap_df %>%
+  group_by(celltype) %>%
+  group_modify(~dplyr::slice_sample(
+    .x,
+    n = min(nrow(.x), n_plot_per_celltype)
+  )) %>%
+  ungroup()
+
+# Celltype colors
+celltypes_cosmx <- sort(unique(umap_df$celltype))
+cosmx_celltype_cols <- setNames(
+  scales::hue_pal()(length(celltypes_cosmx)),
+  celltypes_cosmx
+)
+
+# Plot
+p_cosmx_umap <- ggplot(
+  umap_plot_df,
+  aes(UMAP_1, UMAP_2, color = celltype)
+) +
+  geom_point(
+    size = 0.08,
+    alpha = 0.4,
+    shape = 16
+  ) +
+  ggrepel::geom_text_repel(
+    data = umap_labels,
+    aes(
+      UMAP_1,
+      UMAP_2,
+      label = celltype_clean
+    ),
+    inherit.aes = FALSE,
+    color = "black",
+    size = 2.5,
+    box.padding = 0.5,
+    point.padding = 0.05,
+    segment.color = "gray32",
+    segment.size = 0.3,
+    min.segment.length = 0,
+    max.overlaps = Inf,
+    seed = 123
+  ) +
+  scale_color_manual(values = cosmx_celltype_cols) +
+  coord_equal() +
+  theme_classic(base_size = 12) +
+  theme(
+    legend.position = "none",
+    axis.text = element_blank(),
+    axis.ticks = element_blank(),
+    axis.line = element_line(linewidth = 0.4)
+  ) +
+  labs(
+    x = "UMAP 1",
+    y = "UMAP 2"
+  )
+
+p_cosmx_umap
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig2E_CosMx_UMAP_celltypes.png"
+    )
+  ),
+  p_cosmx_umap,
+  width = 7,
+  height = 4
+)
+
+#### Figure 2F - CosMx plasma cell abundance ####
+pixel_size_um <- 0.1202809
+tissue_buffer_um <- 15
+
+plasma_label_map <- c(
+  "IgA plasma cells" = "IgA+ plasma cells",
+  "IgG plasma cells" = "IgG+ plasma cells"
+)
+
+plasma_celltypes <- names(plasma_label_map)
+
+group_levels <- c(
+  "Non-responder W0", "Non-responder TF",
+  "Responder W0", "Responder W24",
+  "Healthy control"
+)
+
+group_cols <- c(
+  "Responder W0" = unname(annotation_colors$Response.merged["Responder"]),
+  "Responder W24" = colorspace::lighten(unname(annotation_colors$Response.merged["Responder"]), 0.5),
+  "Non-responder W0" = unname(annotation_colors$Response.merged["Non-responder"]),
+  "Non-responder TF" = colorspace::lighten(unname(annotation_colors$Response.merged["Non-responder"]), 0.5),
+  "Healthy control" = unname(annotation_colors$Response.merged["Healthy control"])
+)
+
+calculate_cosmx_tissue_area <- function(metadata, polygons, pixel_size_um = 0.1202809, buffer_um = 15) {
+  meta_use <- metadata %>%
+    filter(is.na(qcCellsPassed) | qcCellsPassed) %>%
+    distinct(sample_id, fov, cell) %>%
+    mutate(lookup_key = paste(cell, fov, sep = "___"))
+
+  key_check <- meta_use %>%
+    dplyr::count(lookup_key, name = "n") %>%
+    filter(n > 1)
+
+  if(nrow(key_check) > 0) {
+    stop("Some cell + fov combinations occur more than once in metadata.")
+  }
+
+  polygon_key <- paste(polygons$cell, polygons$fov, sep = "___")
+  keep <- polygon_key %in% meta_use$lookup_key
+
+  poly_use <- polygons[keep, ]
+  polygon_key <- polygon_key[keep]
+
+  cat("Unique polygon cells before filtering:", dplyr::n_distinct(polygons$cell), "\n")
+  cat("Unique polygon cells after filtering:", dplyr::n_distinct(poly_use$cell), "\n")
+
+  sample_lookup <- setNames(meta_use$sample_id, meta_use$lookup_key)
+  poly_use$sample_id <- unname(sample_lookup[polygon_key])
+
+  if(any(is.na(poly_use$sample_id))) {
+    stop("Some retained polygons could not be assigned to sample_id.")
+  }
+
+  poly_use$fov_id <- paste(poly_use$sample_id, poly_use$fov, sep = "___")
+
+  make_cell_polygon <- function(d) {
+    xy <- cbind(
+      x = d$x_local_px * pixel_size_um,
+      y = d$y_local_px * pixel_size_um
+    )
+
+    xy <- unique(xy)
+    if(nrow(xy) < 3) return(NULL)
+
+    if(xy[1, 1] != xy[nrow(xy), 1] || xy[1, 2] != xy[nrow(xy), 2]) {
+      xy <- rbind(xy, xy[1, ])
+    }
+
+    tryCatch(
+      sf::st_polygon(list(xy)),
+      error = function(e) NULL
+    )
+  }
+
+  fov_split <- split(poly_use, poly_use$fov_id)
+  tissue_area_list <- vector("list", length(fov_split))
+  names(tissue_area_list) <- names(fov_split)
+
+  for(i in seq_along(fov_split)) {
+    d <- fov_split[[i]]
+
+    if(i == 1 || i %% 25 == 0 || i == length(fov_split)) {
+      cat("Processing FOV", i, "of", length(fov_split), "\n")
+    }
+
+    cell_split <- split(d, d$cell)
+    cell_geoms <- lapply(cell_split, make_cell_polygon)
+
+    good <- !vapply(cell_geoms, is.null, logical(1))
+    cell_geoms <- cell_geoms[good]
+
+    if(length(cell_geoms) == 0) {
+      tissue_area_list[[i]] <- tibble(
+        sample_id = unique(d$sample_id)[1],
+        fov = unique(d$fov)[1],
+        tissue_area_um2 = NA_real_,
+        tissue_area_mm2 = NA_real_,
+        n_polygon_cells = 0
+      )
+      next
+    }
+
+    cell_sf <- sf::st_sf(
+      cell = names(cell_geoms),
+      geometry = sf::st_sfc(cell_geoms)
+    ) %>%
+      sf::st_make_valid()
+
+    tissue_mask <- cell_sf %>%
+      sf::st_buffer(dist = buffer_um) %>%
+      sf::st_union() %>%
+      sf::st_buffer(dist = -buffer_um) %>%
+      sf::st_make_valid()
+
+    tissue_area_um2 <- as.numeric(sf::st_area(tissue_mask))
+
+    tissue_area_list[[i]] <- tibble(
+      sample_id = unique(d$sample_id)[1],
+      fov = unique(d$fov)[1],
+      tissue_area_um2 = tissue_area_um2,
+      tissue_area_mm2 = tissue_area_um2 / 1e6,
+      n_polygon_cells = length(cell_geoms)
+    )
+  }
+
+  bind_rows(tissue_area_list) %>%
+    mutate(
+      nominal_FOV_mm2 = (4250 * pixel_size_um / 1000)^2,
+      tissue_fraction = tissue_area_mm2 / nominal_FOV_mm2
+    )
+}
+
+cosmx_tissue_area_cache_file <- file.path(
+  out_dir_files,
+  sprintf(
+    "cosmx_tissue_area_px%.7f_buffer%.1fum.rds",
+    pixel_size_um,
+    tissue_buffer_um
+  )
+)
+if (exists("cosmx_tissue_area")) {
+  if (!file.exists(cosmx_tissue_area_cache_file)) {
+    saveRDS(
+      cosmx_tissue_area,
+      cosmx_tissue_area_cache_file,
+      compress = "xz"
+    )
+    message("Saved in-memory CosMx tissue areas to: ", cosmx_tissue_area_cache_file)
+  }
+} else {
+  if (file.exists(cosmx_tissue_area_cache_file)) {
+    message("Loading cached CosMx tissue areas from: ", cosmx_tissue_area_cache_file)
+    cosmx_tissue_area <- readRDS(cosmx_tissue_area_cache_file)
+  } else {
+    cosmx_tissue_area <- calculate_cosmx_tissue_area(
+      metadata = metadata,
+      polygons = polygons,
+      pixel_size_um = pixel_size_um,
+      buffer_um = tissue_buffer_um
+    )
+    saveRDS(
+      cosmx_tissue_area,
+      cosmx_tissue_area_cache_file,
+      compress = "xz"
+    )
+    message("Saved CosMx tissue-area cache to: ", cosmx_tissue_area_cache_file)
+  }
+}
+fig2f_required_area_columns <- c(
+  "sample_id", "fov", "tissue_area_um2", "tissue_area_mm2",
+  "n_polygon_cells", "nominal_FOV_mm2", "tissue_fraction"
+)
+if (!all(fig2f_required_area_columns %in% colnames(cosmx_tissue_area))) {
+  stop(
+    "The cached cosmx_tissue_area object is incompatible. Delete ",
+    cosmx_tissue_area_cache_file,
+    " and rerun this section to rebuild it."
+  )
+}
+
+metadata_cosmx <- metadata %>%
+  mutate(
+    Week = as.character(Week),
+    Location = as.character(Location),
+    ROINumber = as.character(ROINumber),
+    fov = as.integer(fov),
+    ID.simple = if_else(
+      is.na(ID.simple),
+      NA_character_,
+      formatC(as.integer(ID.simple), width = 3, flag = "0")
+    ),
+    Group = case_when(
+      Response.merged == "Healthy control" ~ "Healthy control",
+      Response.merged == "Responder" & Week == "0" & Nancy.merged == "Inflamed" ~ "Responder W0",
+      Response.merged == "Responder" & Week == "24" ~ "Responder W24",
+      Response.merged == "Non-responder" & Week == "0" & Nancy.merged == "Inflamed" ~ "Non-responder W0",
+      Response.merged == "Non-responder" & Week == "TF" ~ "Non-responder TF",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(Group)) %>%
+  mutate(Group = factor(Group, levels = group_levels))
+
+fov_lookup <- metadata_cosmx %>%
+  distinct(
+    sample_id,
+    fov,
+    ID.simple,
+    Location,
+    Week,
+    Group,
+    ROINumber,
+    Response.merged
+  )
+
+duplicate_fov_lookup <- fov_lookup %>%
+  dplyr::count(sample_id, fov, name = "n") %>%
+  filter(n > 1)
+
+if(nrow(duplicate_fov_lookup) > 0) {
+  stop("FOV lookup is not unique for sample_id + fov.")
+}
+
+cosmx_area_grouped <- cosmx_tissue_area %>%
+  left_join(
+    fov_lookup,
+    by = c("sample_id", "fov")
+  ) %>%
+  filter(
+    !is.na(ID.simple),
+    !is.na(ROINumber),
+    is.finite(tissue_area_mm2),
+    tissue_area_mm2 > 0
+  )
+
+biopsy_area <- cosmx_area_grouped %>%
+  group_by(
+    ID.simple,
+    Location,
+    Week,
+    Group,
+    ROINumber,
+    Response.merged
+  ) %>%
+  summarise(
+    tissue_area_mm2 = sum(tissue_area_mm2, na.rm = TRUE),
+    n_FOV = n_distinct(fov),
+    .groups = "drop"
+  )
+
+biopsy_counts <- metadata_cosmx %>%
+  filter(
+    qcCellsPassed,
+    celltype %in% plasma_celltypes
+  ) %>%
+  dplyr::count(
+    ID.simple,
+    Location,
+    Week,
+    Group,
+    ROINumber,
+    Response.merged,
+    celltype,
+    name = "N_cells"
+  )
+
+biopsy_counts_full <- biopsy_area %>%
+  tidyr::crossing(celltype = plasma_celltypes) %>%
+  left_join(
+    biopsy_counts,
+    by = c(
+      "ID.simple", "Location", "Week", "Group",
+      "ROINumber", "Response.merged", "celltype"
+    )
+  ) %>%
+  mutate(
+    N_cells = tidyr::replace_na(N_cells, 0L),
+    cells_per_mm2 = N_cells / tissue_area_mm2
+  )
+
+plot_density <- biopsy_counts_full %>%
+  group_by(
+    ID.simple,
+    Location,
+    Response.merged,
+    Group,
+    celltype
+  ) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    cells_per_mm2 = N_cells / tissue_area_mm2,
+    n_ROI = n_distinct(ROINumber),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    PairLocationID = paste(ID.simple, Location, sep = "_"),
+    Group = factor(Group, levels = group_levels),
+    celltype = dplyr::recode(as.character(celltype), !!!plasma_label_map),
+    celltype = factor(celltype, levels = unname(plasma_label_map))
+  ) %>%
+  filter(is.finite(cells_per_mm2))
+
+resp_location_pairs <- plot_density %>%
+  filter(Group %in% c("Responder W0", "Responder W24")) %>%
+  distinct(PairLocationID, Group) %>%
+  group_by(PairLocationID) %>%
+  summarise(
+    has_W0 = any(Group == "Responder W0"),
+    has_W24 = any(Group == "Responder W24"),
+    .groups = "drop"
+  ) %>%
+  filter(has_W0 & has_W24) %>%
+  pull(PairLocationID)
+
+nonresp_location_pairs <- plot_density %>%
+  filter(Group %in% c("Non-responder W0", "Non-responder TF")) %>%
+  distinct(PairLocationID, Group) %>%
+  group_by(PairLocationID) %>%
+  summarise(
+    has_W0 = any(Group == "Non-responder W0"),
+    has_TF = any(Group == "Non-responder TF"),
+    .groups = "drop"
+  ) %>%
+  filter(has_W0 & has_TF) %>%
+  pull(PairLocationID)
+
+plot_density <- plot_density %>%
+  mutate(
+    PairLocationID_line = case_when(
+      Response.merged == "Responder" &
+        PairLocationID %in% resp_location_pairs ~ PairLocationID,
+      Response.merged == "Non-responder" &
+        PairLocationID %in% nonresp_location_pairs ~ PairLocationID,
+      TRUE ~ NA_character_
+    )
+  )
+
+stats_density <- biopsy_counts_full %>%
+  group_by(
+    ID.simple,
+    Response.merged,
+    Group,
+    celltype
+  ) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    cells_per_mm2 = N_cells / tissue_area_mm2,
+    n_locations = n_distinct(Location),
+    n_ROI = n_distinct(ROINumber),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Group = factor(Group, levels = group_levels),
+    celltype = dplyr::recode(as.character(celltype), !!!plasma_label_map),
+    celltype = factor(celltype, levels = unname(plasma_label_map))
+  ) %>%
+  filter(is.finite(cells_per_mm2))
+
+plot_density %>%
+  group_by(Group, celltype) %>%
+  summarise(
+    n_patient_locations = n(),
+    n_patients = n_distinct(ID.simple),
+    .groups = "drop"
+  )
+
+stats_density %>%
+  group_by(Group, celltype) %>%
+  summarise(
+    n_patients = n(),
+    .groups = "drop"
+  )
+
+paired_wilcox_patient <- function(d, g1, g2) {
+  w <- d %>%
+    filter(Group %in% c(g1, g2)) %>%
+    select(
+      celltype,
+      ID.simple,
+      Group,
+      cells_per_mm2
+    ) %>%
+    pivot_wider(
+      names_from = Group,
+      values_from = cells_per_mm2
+    ) %>%
+    filter(
+      !is.na(.data[[g1]]),
+      !is.na(.data[[g2]])
+    )
+
+  w %>%
+    group_by(celltype) %>%
+    summarise(
+      n_pairs = n(),
+      p = if(n() >= 2) {
+        wilcox.test(
+          .data[[g1]],
+          .data[[g2]],
+          paired = TRUE,
+          exact = FALSE
+        )$p.value
+      } else {
+        NA_real_
+      },
+      .groups = "drop"
+    ) %>%
+    filter(!is.na(p)) %>%
+    mutate(
+      group1 = g1,
+      group2 = g2
+    )
+}
+
+stats_resp <- paired_wilcox_patient(
+  stats_density,
+  "Responder W0",
+  "Responder W24"
+) %>%
+  mutate(contrast = "Resp_W0_vs_W24")
+
+stats_nonresp <- paired_wilcox_patient(
+  stats_density,
+  "Non-responder W0",
+  "Non-responder TF"
+) %>%
+  mutate(contrast = "Nonresp_W0_vs_TF")
+
+stats_between <- stats_density %>%
+  group_by(celltype) %>%
+  rstatix::pairwise_wilcox_test(
+    cells_per_mm2 ~ Group,
+    comparisons = list(
+      c("Responder W0", "Non-responder W0"),
+      c("Responder W24", "Non-responder TF")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" &
+        group2 == "Non-responder W0" ~ "Resp_vs_Nonresp_W0",
+      group1 == "Responder W24" &
+        group2 == "Non-responder TF" ~ "Resp_vs_Nonresp_End",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+stats_hc <- stats_density %>%
+  group_by(celltype) %>%
+  rstatix::pairwise_wilcox_test(
+    cells_per_mm2 ~ Group,
+    comparisons = list(
+      c("Responder W0", "Healthy control"),
+      c("Responder W24", "Healthy control"),
+      c("Non-responder W0", "Healthy control"),
+      c("Non-responder TF", "Healthy control")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" &
+        group2 == "Healthy control" ~ "Resp_W0_vs_HC",
+      group1 == "Responder W24" &
+        group2 == "Healthy control" ~ "Resp_W24_vs_HC",
+      group1 == "Non-responder W0" &
+        group2 == "Healthy control" ~ "Nonresp_W0_vs_HC",
+      group1 == "Non-responder TF" &
+        group2 == "Healthy control" ~ "Nonresp_TF_vs_HC",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+stats_all <- bind_rows(
+  stats_resp %>% select(celltype, group1, group2, p, contrast),
+  stats_nonresp %>% select(celltype, group1, group2, p, contrast),
+  stats_between %>% select(celltype, group1, group2, p, contrast),
+  stats_hc %>% select(celltype, group1, group2, p, contrast)
+) %>%
+  group_by(contrast) %>%
+  mutate(
+    p.adj = p.adjust(p, method = "BH")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p.label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01 ~ "**",
+      p.adj < 0.05 ~ "*",
+      TRUE ~ NA_character_
+    )
+  )
+
+stats_all %>%
+  arrange(celltype, contrast)
+
+stats_sig <- stats_all %>%
+  filter(!is.na(p.label))
+
+y_positions <- plot_density %>%
+  group_by(celltype) %>%
+  summarise(
+    y.max = max(cells_per_mm2, na.rm = TRUE),
+    y.min = min(cells_per_mm2, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    range = y.max - y.min,
+    range = if_else(
+      range == 0,
+      abs(y.max) * 0.1 + 0.1,
+      range
+    ),
+    base = y.max + range * 0.08,
+    step = range * 0.10
+  )
+
+stats_sig <- stats_sig %>%
+  left_join(
+    y_positions,
+    by = "celltype"
+  ) %>%
+  group_by(celltype) %>%
+  mutate(
+    y.position = base + (row_number() - 1) * step
+  ) %>%
+  ungroup()
+
+p_fig2F <- ggplot(
+  plot_density,
+  aes(Group, cells_per_mm2)
+) +
+  geom_boxplot(
+    aes(fill = Group),
+    outlier.shape = NA,
+    alpha = 0.25,
+    width = 0.65,
+    linewidth = 0.4,
+    color = "black"
+  ) +
+  scale_fill_manual(
+    values = group_cols,
+    drop = FALSE
+  ) +
+  ggnewscale::new_scale_fill() +
+  geom_line(
+    data = plot_density %>%
+      filter(
+        !is.na(PairLocationID_line),
+        Group %in% c("Responder W0", "Responder W24")
+      ),
+    aes(
+      group = interaction(
+        celltype,
+        PairLocationID_line
+      )
+    ),
+    color = "grey65",
+    alpha = 0.4
+  ) +
+  geom_line(
+    data = plot_density %>%
+      filter(
+        !is.na(PairLocationID_line),
+        Group %in% c("Non-responder W0", "Non-responder TF")
+      ),
+    aes(
+      group = interaction(
+        celltype,
+        PairLocationID_line
+      )
+    ),
+    color = "grey65",
+    alpha = 0.4
+  ) +
+  geom_point(
+    aes(
+      fill = ID.simple,
+      shape = Response.merged
+    ),
+    position = position_jitter(
+      width = 0.15,
+      height = 0
+    ),
+    size = 3,
+    alpha = 0.8,
+    stroke = 0
+  ) +
+  scale_fill_manual(
+    values = annotation_colors$ID.simple,
+    name = "Patient",
+    drop = TRUE
+  ) +
+  scale_shape_manual(
+    values = c(
+      "Non-responder" = 22,
+      "Responder" = 23,
+      "Healthy control" = 21
+    ),
+    name = "Response"
+  ) +
+  facet_wrap(
+    ~celltype,
+    scales = "free_y",
+    nrow = 1
+  ) +
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(0.03, 0.18)
+    )
+  ) +
+  coord_cartesian(
+    clip = "off"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 60,
+      hjust = 1
+    ),
+    panel.spacing = grid::unit(1, "mm"),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.2
+    )
+  ) +
+  labs(
+    x = NULL,
+    y = expression(
+      "Cell density (cells/mm"^2 * ")"
+    )
+  )
+
+if(nrow(stats_sig) > 0) {
+  p_fig2F <- p_fig2F +
+    ggpubr::stat_pvalue_manual(
+      stats_sig,
+      label = "p.label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      size = 4
+    )
+}
+
+p_fig2F
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig2F_CosMx_plasma_cell_abundance_patientstats.pdf"
+    )
+  ),
+  p_fig2F,
+  width = 5,
+  height = 4
+)
+
+#### Figure S2B - CosMx abundance all celltypes ####
+group_levels <- c(
+  "Non-responder W0","Non-responder TF",
+  "Responder W0","Responder W24",
+  "Healthy control"
+)
+
+group_cols <- c(
+  "Responder W0" = unname(annotation_colors$Response.merged["Responder"]),
+  "Responder W24" = colorspace::lighten(unname(annotation_colors$Response.merged["Responder"]), 0.5),
+  "Non-responder W0" = unname(annotation_colors$Response.merged["Non-responder"]),
+  "Non-responder TF" = colorspace::lighten(unname(annotation_colors$Response.merged["Non-responder"]), 0.5),
+  "Healthy control" = unname(annotation_colors$Response.merged["Healthy control"])
+)
+
+# Merge the two mast-cell annotations before counting
+metadata_cosmx_all <- metadata_cosmx %>%
+  mutate(
+    celltype = case_when(
+      celltype %in% c("mast","Mast cell") ~ "Mast cell",
+      TRUE ~ as.character(celltype)
+    ),
+    celltype_clean = recode(
+      celltype,
+      !!!clean.cosmx.celltype,
+      .default = celltype
+    )
+  )
+
+all_cosmx_celltypes <- sort(unique(metadata_cosmx_all$celltype))
+
+# Cell counts per biopsy
+biopsy_counts_all <- metadata_cosmx_all %>%
+  filter(
+    qcCellsPassed,
+    !is.na(celltype)
+  ) %>%
+  dplyr::count(
+    ID.simple,
+    Location,
+    Week,
+    Group,
+    ROINumber,
+    Response.merged,
+    celltype,
+    name = "N_cells"
+  )
+
+# Explicit zeros for every celltype in every biopsy
+biopsy_counts_all_full <- biopsy_area %>%
+  tidyr::crossing(
+    celltype = all_cosmx_celltypes
+  ) %>%
+  left_join(
+    biopsy_counts_all,
+    by = c(
+      "ID.simple","Location","Week","Group",
+      "ROINumber","Response.merged","celltype"
+    )
+  ) %>%
+  mutate(
+    N_cells = replace_na(N_cells, 0L),
+    cells_per_mm2 = N_cells / tissue_area_mm2,
+    celltype_clean = recode(
+      celltype,
+      !!!clean.cosmx.celltype,
+      .default = celltype
+    )
+  )
+
+# Plot data: one point per patient x location
+plot_density_all <- biopsy_counts_all_full %>%
+  group_by(
+    ID.simple,
+    Location,
+    Response.merged,
+    Group,
+    celltype,
+    celltype_clean
+  ) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    cells_per_mm2 = N_cells / tissue_area_mm2,
+    n_ROI = n_distinct(ROINumber),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    PairLocationID = paste(ID.simple, Location, sep = "_"),
+    Group = factor(Group, levels = group_levels)
+  ) %>%
+  filter(is.finite(cells_per_mm2))
+
+# True patient x location longitudinal matches for plotting lines
+resp_location_pairs <- plot_density_all %>%
+  filter(Group %in% c("Responder W0","Responder W24")) %>%
+  distinct(PairLocationID, Group) %>%
+  group_by(PairLocationID) %>%
+  summarise(
+    has_W0 = any(Group == "Responder W0"),
+    has_W24 = any(Group == "Responder W24"),
+    .groups = "drop"
+  ) %>%
+  filter(has_W0 & has_W24) %>%
+  pull(PairLocationID)
+
+nonresp_location_pairs <- plot_density_all %>%
+  filter(Group %in% c("Non-responder W0","Non-responder TF")) %>%
+  distinct(PairLocationID, Group) %>%
+  group_by(PairLocationID) %>%
+  summarise(
+    has_W0 = any(Group == "Non-responder W0"),
+    has_TF = any(Group == "Non-responder TF"),
+    .groups = "drop"
+  ) %>%
+  filter(has_W0 & has_TF) %>%
+  pull(PairLocationID)
+
+plot_density_all <- plot_density_all %>%
+  mutate(
+    PairLocationID_line = case_when(
+      Response.merged == "Responder" &
+        PairLocationID %in% resp_location_pairs ~ PairLocationID,
+
+      Response.merged == "Non-responder" &
+        PairLocationID %in% nonresp_location_pairs ~ PairLocationID,
+
+      TRUE ~ NA_character_
+    )
+  )
+
+# Statistics data: exactly one value per patient
+stats_density_all <- biopsy_counts_all_full %>%
+  group_by(
+    ID.simple,
+    Response.merged,
+    Group,
+    celltype,
+    celltype_clean
+  ) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    cells_per_mm2 = N_cells / tissue_area_mm2,
+    n_locations = n_distinct(Location),
+    n_ROI = n_distinct(ROINumber),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Group = factor(Group, levels = group_levels)
+  ) %>%
+  filter(is.finite(cells_per_mm2))
+
+# QC
+plot_density_all %>%
+  group_by(Group, celltype_clean) %>%
+  summarise(
+    n_patient_locations = n(),
+    n_patients = n_distinct(ID.simple),
+    .groups = "drop"
+  )
+
+stats_density_all %>%
+  group_by(Group, celltype_clean) %>%
+  summarise(
+    n_patients = n(),
+    .groups = "drop"
+  )
+
+# Patient-level paired longitudinal tests
+paired_wilcox_patient_all <- function(d, g1, g2) {
+
+  w <- d %>%
+    filter(Group %in% c(g1,g2)) %>%
+    select(
+      celltype,
+      celltype_clean,
+      ID.simple,
+      Group,
+      cells_per_mm2
+    ) %>%
+    pivot_wider(
+      names_from = Group,
+      values_from = cells_per_mm2
+    ) %>%
+    filter(
+      !is.na(.data[[g1]]),
+      !is.na(.data[[g2]])
+    )
+
+  w %>%
+    group_by(celltype, celltype_clean) %>%
+    summarise(
+      n_pairs = n(),
+      p = if(n() >= 2)
+        wilcox.test(
+          .data[[g1]],
+          .data[[g2]],
+          paired = TRUE,
+          exact = FALSE
+        )$p.value
+      else NA_real_,
+      .groups = "drop"
+    ) %>%
+    filter(!is.na(p)) %>%
+    mutate(
+      group1 = g1,
+      group2 = g2
+    )
+}
+
+stats_resp_all <- paired_wilcox_patient_all(
+  stats_density_all,
+  "Responder W0",
+  "Responder W24"
+) %>%
+  mutate(contrast = "Resp_W0_vs_W24")
+
+stats_nonresp_all <- paired_wilcox_patient_all(
+  stats_density_all,
+  "Non-responder W0",
+  "Non-responder TF"
+) %>%
+  mutate(contrast = "Nonresp_W0_vs_TF")
+
+# Patient-level responder vs non-responder
+stats_between_all <- stats_density_all %>%
+  group_by(celltype, celltype_clean) %>%
+  rstatix::pairwise_wilcox_test(
+    cells_per_mm2 ~ Group,
+    comparisons = list(
+      c("Responder W0","Non-responder W0"),
+      c("Responder W24","Non-responder TF")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" & group2 == "Non-responder W0" ~ "Resp_vs_Nonresp_W0",
+      group1 == "Responder W24" & group2 == "Non-responder TF" ~ "Resp_vs_Nonresp_End",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+# Patient-level HC comparisons
+stats_hc_all <- stats_density_all %>%
+  group_by(celltype, celltype_clean) %>%
+  rstatix::pairwise_wilcox_test(
+    cells_per_mm2 ~ Group,
+    comparisons = list(
+      c("Responder W0","Healthy control"),
+      c("Responder W24","Healthy control"),
+      c("Non-responder W0","Healthy control"),
+      c("Non-responder TF","Healthy control")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" & group2 == "Healthy control" ~ "Resp_W0_vs_HC",
+      group1 == "Responder W24" & group2 == "Healthy control" ~ "Resp_W24_vs_HC",
+      group1 == "Non-responder W0" & group2 == "Healthy control" ~ "Nonresp_W0_vs_HC",
+      group1 == "Non-responder TF" & group2 == "Healthy control" ~ "Nonresp_TF_vs_HC",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+# BH across all CosMx celltypes within each biological contrast
+stats_all_S2B <- bind_rows(
+  stats_resp_all %>%
+    select(celltype,celltype_clean,group1,group2,p,contrast),
+
+  stats_nonresp_all %>%
+    select(celltype,celltype_clean,group1,group2,p,contrast),
+
+  stats_between_all %>%
+    select(celltype,celltype_clean,group1,group2,p,contrast),
+
+  stats_hc_all %>%
+    select(celltype,celltype_clean,group1,group2,p,contrast)
+) %>%
+  group_by(contrast) %>%
+  mutate(
+    p.adj = p.adjust(p, method = "BH")
+  ) %>%
+  ungroup() %>%
+  mutate(
+    p.label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01 ~ "**",
+      p.adj < 0.05 ~ "*",
+      TRUE ~ NA_character_
+    )
+  )
+
+stats_sig_S2B <- stats_all_S2B %>%
+  filter(!is.na(p.label))
+
+# Y positions based on all displayed patient-location datapoints
+y_positions_S2B <- plot_density_all %>%
+  group_by(celltype_clean) %>%
+  summarise(
+    y.max = max(cells_per_mm2, na.rm = TRUE),
+    y.min = min(cells_per_mm2, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    range = y.max - y.min,
+    range = if_else(
+      range == 0,
+      abs(y.max) * 0.1 + 0.1,
+      range
+    ),
+    base = y.max + range * 0.08,
+    step = range * 0.10
+  )
+
+stats_sig_S2B <- stats_sig_S2B %>%
+  left_join(
+    y_positions_S2B,
+    by = "celltype_clean"
+  ) %>%
+  group_by(celltype_clean) %>%
+  mutate(
+    y.position = base + (row_number() - 1) * step
+  ) %>%
+  ungroup()
+
+# Preserve the curated order, then append valid labels not explicitly included
+# in clean.cosmx.celltype so they remain separate facets instead of becoming NA.
+celltype_order_S2B_mapped <- clean.cosmx.celltype[
+  names(clean.cosmx.celltype) %in% all_cosmx_celltypes
+] %>%
+  unname() %>%
+  unique()
+
+celltype_order_S2B_unmatched <- sort(setdiff(
+  unique(as.character(plot_density_all$celltype_clean)),
+  celltype_order_S2B_mapped
+))
+
+celltype_order_S2B <- c(
+  celltype_order_S2B_mapped,
+  celltype_order_S2B_unmatched
+)
+
+plot_density_all <- plot_density_all %>%
+  mutate(
+    celltype_clean = factor(
+      celltype_clean,
+      levels = celltype_order_S2B
+    )
+  )
+
+stats_sig_S2B <- stats_sig_S2B %>%
+  mutate(
+    celltype_clean = factor(
+      celltype_clean,
+      levels = celltype_order_S2B
+    )
+  )
+
+p_figS2B <- ggplot(
+  plot_density_all,
+  aes(Group, cells_per_mm2)
+) +
+  geom_boxplot(
+    aes(fill = Group),
+    outlier.shape = NA,
+    alpha = 0.25,
+    width = 0.65,
+    linewidth = 0.4,
+    color = "black"
+  ) +
+  scale_fill_manual(
+    values = group_cols,
+    drop = FALSE
+  ) +
+  ggnewscale::new_scale_fill() +
+
+  geom_line(
+    data = plot_density_all %>%
+      filter(
+        !is.na(PairLocationID_line),
+        Group %in% c("Responder W0","Responder W24")
+      ),
+    aes(
+      group = interaction(
+        celltype_clean,
+        PairLocationID_line
+      )
+    ),
+    color = "grey65",
+    alpha = 0.4
+  ) +
+
+  geom_line(
+    data = plot_density_all %>%
+      filter(
+        !is.na(PairLocationID_line),
+        Group %in% c("Non-responder W0","Non-responder TF")
+      ),
+    aes(
+      group = interaction(
+        celltype_clean,
+        PairLocationID_line
+      )
+    ),
+    color = "grey65",
+    alpha = 0.4
+  ) +
+
+  geom_point(
+    aes(
+      fill = ID.simple,
+      shape = Response.merged
+    ),
+    position = position_jitter(
+      width = 0.15,
+      height = 0
+    ),
+    size = 2.2,
+    alpha = 0.8,
+    stroke = 0
+  ) +
+  scale_fill_manual(
+    values = annotation_colors$ID.simple,
+    name = "Patient",
+    drop = TRUE
+  ) +
+  scale_shape_manual(
+    values = c(
+      "Non-responder" = 22,
+      "Responder" = 23,
+      "Healthy control" = 21
+    ),
+    name = "Response"
+  ) +
+  facet_wrap(
+    ~celltype_clean,
+    scales = "free_y",
+    ncol = 6
+  ) +
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(0.03,0.20)
+    )
+  ) +
+  coord_cartesian(
+    clip = "off"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(
+      angle = 60,
+      hjust = 1,
+      size = 7
+    ),
+    strip.text = element_text(size = 5),
+    panel.spacing = grid::unit(1, "mm"),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.2
+    )
+  ) +
+  labs(
+    x = NULL,
+    y = expression(
+      "Cell density (cells/mm"^2 * ")"
+    )
+  )
+
+if(nrow(stats_sig_S2B) > 0) {
+  p_figS2B <- p_figS2B +
+    ggpubr::stat_pvalue_manual(
+      stats_sig_S2B,
+      label = "p.label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      size = 3
+    )
+}
+
+p_figS2B
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_FigS2B_CosMx_all_celltype_abundance_patientstats.pdf"
+    )
+  ),
+  p_figS2B,
+  width = 8,
+  height = 10
+)
+
+```
+
+# Figure (S)4
+```{r}
+#### Define and quantify the CosMx CN5-like neighbourhood ####
+fig5_x_col <- "x_slide_mm"
+fig5_y_col <- "y_slide_mm"
+fig5_radius_um <- 20
+# The IMC expansion-graph workflow retains all focal cells, including cells with
+# no neighbours inside 20 um, which receive an all-zero neighbour profile.
+fig5_seed <- 123
+fig5_k_candidates <- 6:20
+# NA selects the highest-silhouette solution among candidates that pass the
+# stability and minimum-cluster-size thresholds.
+fig5_k_override <- NA_integer_
+fig5_k_repeats <- 5
+fig5_k_nstart_per_repeat <- 10
+fig5_final_nstart <- 50
+fig5_k_selection_max_cells <- 12000
+fig5_silhouette_max_cells <- 2000
+fig5_min_cluster_fraction <- 0.01
+fig5_min_stability_ari <- 0.80
+
+canonicalise_fig5_celltype <- function(x) {
+  x <- collapse_tcell_celltypes(x)
+  if (exists("clean.cosmx.celltype")) {
+    x <- dplyr::recode(
+      as.character(x),
+      !!!clean.cosmx.celltype,
+      .default = as.character(x)
+    )
+  }
+  dplyr::case_when(
+    stringr::str_detect(x, regex("IgA.*plasma", ignore_case = TRUE)) ~ "IgA plasma cells",
+    stringr::str_detect(x, regex("IgG.*plasma", ignore_case = TRUE)) ~ "IgG plasma cells",
+    stringr::str_detect(x, regex("CD4", ignore_case = TRUE)) ~ "CD4+ T cells",
+    stringr::str_detect(x, regex("CD8", ignore_case = TRUE)) ~ "CD8+ T cells",
+    stringr::str_detect(x, regex("fibro|stromal", ignore_case = TRUE)) ~ "Fibroblasts",
+    TRUE ~ as.character(x)
+  )
+}
+
+fig5_cn5_lineages <- c(
+  "CD16- M2 Macrophages",
+  "Non-resident IgA+ plasma cells",
+  "Tissue-resident IgA+ plasma cells",
+  "CD4+ T cells",
+  "CD8+ T cells",
+  "Fibroblasts"
+)
+
+# Marker definitions used for macrophage refinement and cell-type QC. Existing
+# CD4/CD8/fibroblast calls are retained. Existing IgA plasma cells are split only
+# by ITGAE detection because multi-marker gates were too sparse in these data.
+fig5_marker_sets <- list(
+  macrophage_lineage = c("CD68", "CD163"),
+  macrophage_hla2 = c(
+    "HLA-DRA", "HLA-DPA1", "HLA-DQB1", "HLA-DQB2",
+    "HLA-DQA2", "HLA-DQA1", "HLA-DPB1"
+  ),
+  cd16 = "FCGR3A",
+  leukocyte = "PTPRC",
+  cd3 = c("CD3D", "CD3E", "CD3G"),
+  cd4 = "CD4",
+  cd8 = c("CD8A", "CD8B"),
+  iga = c("IGHA1", "IGHA2"),
+  tissue_resident = "ITGAE",
+  vista = "VSIR",
+  fibroblast = c(
+    "COL1A1", "COL1A2", "COL3A1", "DCN", "LUM", "PDGFRA", "COL6A1"
+  )
+)
+
+fig5_requested_markers <- unique(unlist(fig5_marker_sets, use.names = FALSE))
+fig5_gene_lookup <- setNames(colnames(counts), toupper(colnames(counts)))
+fig5_marker_actual <- unname(fig5_gene_lookup[toupper(fig5_requested_markers)])
+
+fig5_marker_coverage <- tibble(
+  requested_gene = fig5_requested_markers,
+  assay_gene = fig5_marker_actual,
+  measured = !is.na(fig5_marker_actual)
+)
+
+fig5_required_marker_groups <- list(
+  FCGR3A = "FCGR3A",
+  macrophage_lineage = fig5_marker_sets$macrophage_lineage,
+  macrophage_HLAII = fig5_marker_sets$macrophage_hla2,
+  ITGAE = "ITGAE"
+)
+
+fig5_missing_marker_groups <- names(fig5_required_marker_groups)[
+  !vapply(
+    fig5_required_marker_groups,
+    function(marker_group) any(
+      toupper(marker_group) %in% toupper(na.omit(fig5_marker_actual))
+    ),
+    logical(1)
+  )
+]
+
+if (length(fig5_missing_marker_groups) > 0) {
+  stop(
+    "Cannot perform the Figure 4 marker refinement. Missing required marker ",
+    "groups in the CosMx panel: ",
+    paste(fig5_missing_marker_groups, collapse = ", "),
+    ". Inspect fig5_marker_coverage for individual genes."
+  )
+}
+
+fig5_measured_markers <- unique(na.omit(fig5_marker_actual))
+if (length(fig5_measured_markers) == 0) {
+  stop("None of the Figure 4 marker genes are present in the CosMx count matrix.")
+}
+
+fig5_cells <- metadata_cosmx_grouped$cell
+fig5_marker_matrix <- as.matrix(
+  counts[fig5_cells, fig5_measured_markers, drop = FALSE]
+)
+colnames(fig5_marker_matrix) <- toupper(colnames(fig5_marker_matrix))
+
+# Add explicit zero columns for unmeasured genes so the rules remain readable.
+for (gene in fig5_requested_markers) {
+  if (!toupper(gene) %in% colnames(fig5_marker_matrix)) {
+    missing_gene_column <- matrix(
+      0,
+      nrow = nrow(fig5_marker_matrix),
+      ncol = 1,
+      dimnames = list(NULL, toupper(gene))
+    )
+    fig5_marker_matrix <- cbind(fig5_marker_matrix, missing_gene_column)
+  }
+}
+
+fig5_marker_positive_n <- function(marker_set) {
+  rowSums(fig5_marker_matrix[, toupper(marker_set), drop = FALSE] > 0)
+}
+
+fig5_marker_is_measured <- function(marker_set) {
+  toupper(marker_set) %in% toupper(fig5_measured_markers)
+}
+
+fig5_broad_celltype <- canonicalise_fig5_celltype(
+  metadata_cosmx_grouped$celltype
+)
+
+fig5_macrophage_min <- min(
+  2L,
+  sum(fig5_marker_is_measured(fig5_marker_sets$macrophage_lineage))
+)
+fig5_fibroblast_min <- min(
+  2L,
+  sum(fig5_marker_is_measured(fig5_marker_sets$fibroblast))
+)
+
+fig5_marker_calls <- tibble(
+  cell = fig5_cells,
+  broad_celltype = fig5_broad_celltype,
+  macrophage_lineage_n = fig5_marker_positive_n(
+    fig5_marker_sets$macrophage_lineage
+  ),
+  macrophage_hla2_n = fig5_marker_positive_n(fig5_marker_sets$macrophage_hla2),
+  FCGR3A_positive = fig5_marker_positive_n(fig5_marker_sets$cd16) > 0,
+  PTPRC_positive = fig5_marker_positive_n(fig5_marker_sets$leukocyte) > 0,
+  CD3_positive = fig5_marker_positive_n(fig5_marker_sets$cd3) > 0,
+  CD4_positive = fig5_marker_positive_n(fig5_marker_sets$cd4) > 0,
+  CD8_positive = fig5_marker_positive_n(fig5_marker_sets$cd8) > 0,
+  IGHA_positive = fig5_marker_positive_n(fig5_marker_sets$iga) > 0,
+  ITGAE_positive = fig5_marker_positive_n(fig5_marker_sets$tissue_resident) > 0,
+  VSIR_positive = fig5_marker_positive_n(fig5_marker_sets$vista) > 0,
+  fibroblast_marker_n = fig5_marker_positive_n(fig5_marker_sets$fibroblast)
+) %>%
+  mutate(
+    CD16neg_M2_macrophage =
+      str_detect(
+        broad_celltype,
+        regex("macroph", ignore_case = TRUE)
+      ) &
+      fig5_marker_is_measured("FCGR3A") &
+      !FCGR3A_positive &
+      fig5_macrophage_min > 0 &
+      macrophage_lineage_n >= fig5_macrophage_min &
+      any(fig5_marker_is_measured(fig5_marker_sets$macrophage_hla2)) &
+      macrophage_hla2_n >= 1,
+    tissue_resident_iga =
+      broad_celltype == "IgA plasma cells" &
+      fig5_marker_is_measured("ITGAE") & ITGAE_positive,
+    non_resident_iga =
+      broad_celltype == "IgA plasma cells" &
+      fig5_marker_is_measured("ITGAE") & !ITGAE_positive,
+    celltype_fig5 = case_when(
+      tissue_resident_iga ~ "Tissue-resident IgA+ plasma cells",
+      non_resident_iga ~ "Non-resident IgA+ plasma cells",
+      CD16neg_M2_macrophage ~ "CD16- M2 Macrophages",
+      TRUE ~ broad_celltype
+    )
+  )
+
+fig5_refined_call_summary <- fig5_marker_calls %>%
+  count(broad_celltype, celltype_fig5, name = "n_cells") %>%
+  group_by(broad_celltype) %>%
+  mutate(fraction_of_broad_type = n_cells / sum(n_cells)) %>%
+  ungroup()
+
+fig5_marker_qc <- as.data.frame(
+  fig5_marker_matrix[, toupper(fig5_measured_markers), drop = FALSE] > 0
+) %>%
+  mutate(cell = fig5_cells) %>%
+  pivot_longer(-cell, names_to = "marker", values_to = "detected") %>%
+  left_join(
+    fig5_marker_calls %>% select(cell, celltype_fig5),
+    by = "cell"
+  ) %>%
+  filter(celltype_fig5 %in% fig5_cn5_lineages) %>%
+  group_by(celltype_fig5, marker) %>%
+  summarise(
+    percent_positive = 100 * mean(detected),
+    n_cells = n(),
+    .groups = "drop"
+  )
+
+#### Figure S4A - IMC celltypes marker heatmap ####
+p_fig5_marker_qc <- ggplot(
+  fig5_marker_qc,
+  aes(marker, celltype_fig5, fill = percent_positive)
+) +
+  geom_tile() +
+  scale_fill_viridis_c(limits = c(0, 100), option = "C") +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.title = element_blank()
+  ) +
+  labs(fill = "% positive")
+p_fig5_marker_qc
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_FigS5A_IMC_marker_refinement.pdf")
+  ),
+  p_fig5_marker_qc,
+  width = 12,
+  height = 5
+)
+
+# The IMC input excludes its "Unknown" class before graph construction. Apply the
+# corresponding exclusion here while retaining the current cleaned CosMx labels.
+fig5_undefined_labels <- c(
+  "unknown",
+  "unresolved",
+  "undefined",
+  "unresolved / low specificity cells",
+  "unresolved / low-specificity cells",
+  "unresolved / low specificity",
+  "unresolved / low-specificity"
+)
+
+meta_fig5_prefilter <- metadata_cosmx_grouped %>%
+  left_join(
+    fig5_marker_calls %>% select(cell, celltype_fig5),
+    by = "cell"
+  ) %>%
+  mutate(
+    SpatialUnit = paste(sample_id, fov, sep = "__"),
+    celltype_fig5_normalised = str_to_lower(str_squish(celltype_fig5)),
+    undefined_cell = is.na(celltype_fig5_normalised) |
+      celltype_fig5_normalised == "" |
+      celltype_fig5_normalised %in% fig5_undefined_labels
+  ) %>%
+  filter(
+    qcCellsPassed,
+    !is.na(.data[[fig5_x_col]]),
+    !is.na(.data[[fig5_y_col]]),
+    !is.na(Group)
+  )
+
+fig5_undefined_cell_qc <- meta_fig5_prefilter %>%
+  group_by(Group, SpatialUnit) %>%
+  summarise(
+    n_cells_before = n(),
+    n_undefined_removed = sum(undefined_cell),
+    fraction_undefined_removed = mean(undefined_cell),
+    n_cells_after = sum(!undefined_cell),
+    .groups = "drop"
+  )
+
+meta_fig5 <- meta_fig5_prefilter %>%
+  filter(!undefined_cell) %>%
+  select(-celltype_fig5_normalised, -undefined_cell)
+
+if (nrow(meta_fig5) == 0) {
+  stop("No cells remain after removing undefined/unresolved annotations.")
+}
+message(
+  "Removed ",
+  scales::comma(sum(meta_fig5_prefilter$undefined_cell)),
+  " undefined/unresolved cells before CN analysis; ",
+  scales::comma(nrow(meta_fig5)),
+  " cells remain."
+)
+
+stopifnot(
+  all(meta_fig5$cell %in% rownames(counts)),
+  all(c(fig5_x_col, fig5_y_col) %in% colnames(meta_fig5))
+)
+
+# Count neighbours around every cell. The focal cell is excluded, preventing its
+# own identity from directly determining its neighbourhood assignment.
+make_fig5_neighbour_counts <- function(df, radius_um) {
+  if (nrow(df) < 2) return(tibble())
+
+  coords <- as.matrix(df[, c(fig5_x_col, fig5_y_col)])
+  nn <- dbscan::frNN(
+    coords,
+    eps = radius_um / 1000,
+    sort = FALSE
+  )
+
+  neighbour_lengths <- lengths(nn$id)
+  if (sum(neighbour_lengths) == 0) return(tibble())
+
+  focal_row <- rep(seq_along(nn$id), neighbour_lengths)
+  neighbour_row <- unlist(nn$id, use.names = FALSE)
+  distance_mm <- unlist(nn$dist, use.names = FALSE)
+
+  tibble(focal_row, neighbour_row, distance_mm) %>%
+    #filter(neighbour_row != focal_row) %>%
+    transmute(
+      cell = df$cell[focal_row],
+      neighbour_celltype = df$celltype_fig5[neighbour_row]
+    ) %>%
+    count(cell, neighbour_celltype, name = "n")
+}
+
+set.seed(fig5_seed)
+fig5_neighbour_counts <- meta_fig5 %>%
+  group_by(SpatialUnit) %>%
+  group_split() %>%
+  purrr::map_dfr(
+    make_fig5_neighbour_counts,
+    radius_um = fig5_radius_um
+  )
+
+fig5_neighbour_totals <- fig5_neighbour_counts %>%
+  group_by(cell) %>%
+  summarise(n_neighbours = sum(n), .groups = "drop")
+
+fig5_neighbour_long <- fig5_neighbour_counts %>%
+  left_join(fig5_neighbour_totals, by = "cell") %>%
+  mutate(proportion = n / n_neighbours)
+
+fig5_all_focal_cells <- meta_fig5 %>%
+  distinct(cell)
+
+# Retain absolute counts for reporting, but match aggregateNeighbors() in the IMC
+# workflow by clustering neighbour proportions. Cells without neighbours receive
+# an all-zero profile rather than being filtered out.
+fig5_neighbour_count_wide_core <- fig5_neighbour_long %>%
+  select(cell, neighbour_celltype, n) %>%
+  pivot_wider(
+    names_from = neighbour_celltype,
+    values_from = n,
+    values_fill = 0,
+    names_prefix = "ct__"
+  )
+
+fig5_neighbour_composition_core <- fig5_neighbour_long %>%
+  select(cell, neighbour_celltype, proportion) %>%
+  pivot_wider(
+    names_from = neighbour_celltype,
+    values_from = proportion,
+    values_fill = 0,
+    names_prefix = "ct__"
+  )
+
+fig5_neighbour_count_wide <- fig5_all_focal_cells %>%
+  left_join(fig5_neighbour_totals, by = "cell") %>%
+  left_join(fig5_neighbour_count_wide_core, by = "cell") %>%
+  mutate(
+    n_neighbours = replace_na(n_neighbours, 0L),
+    across(starts_with("ct__"), ~replace_na(.x, 0))
+  ) %>%
+  arrange(cell)
+
+fig5_neighbour_composition <- fig5_all_focal_cells %>%
+  left_join(fig5_neighbour_totals, by = "cell") %>%
+  left_join(fig5_neighbour_composition_core, by = "cell") %>%
+  mutate(
+    n_neighbours = replace_na(n_neighbours, 0L),
+    across(starts_with("ct__"), ~replace_na(.x, 0))
+  ) %>%
+  arrange(cell)
+
+stopifnot(identical(
+  fig5_neighbour_count_wide$cell,
+  fig5_neighbour_composition$cell
+))
+
+fig5_feature_cols <- grep(
+  "^ct__", colnames(fig5_neighbour_composition), value = TRUE
+)
+if (nrow(fig5_neighbour_composition) <= max(fig5_k_candidates) ||
+    length(fig5_feature_cols) < 2) {
+  stop("Insufficient spatial neighbourhood data for neighbourhood model selection.")
+}
+
+# aggregateNeighbors() uses proportions by default in the IMC workflow. Remove
+# zero-variance features, then z-score each cell-type proportion in the same way
+# as cn_mat <- scale(as.matrix(spe$aggregatedNeighbors)).
+fig5_neighbour_proportion_matrix <- as.matrix(
+  fig5_neighbour_composition[, fig5_feature_cols, drop = FALSE]
+)
+fig5_feature_sd <- apply(fig5_neighbour_proportion_matrix, 2, stats::sd)
+fig5_scaled_feature_cols <- names(fig5_feature_sd)[
+  is.finite(fig5_feature_sd) & fig5_feature_sd > 0
+]
+if (length(fig5_scaled_feature_cols) < 2) {
+  stop("Fewer than two neighbour-proportion features have non-zero variance.")
+}
+
+fig5_composition_matrix <- scale(
+  fig5_neighbour_proportion_matrix[, fig5_scaled_feature_cols, drop = FALSE],
+  center = TRUE,
+  scale = TRUE
+)
+if (any(!is.finite(fig5_composition_matrix))) {
+  stop("Scaled CosMx neighbour-proportion matrix contains non-finite values.")
+}
+
+fig5_scaling_parameters <- tibble(
+  feature = fig5_scaled_feature_cols,
+  celltype_fig5 = sub("^ct__", "", fig5_scaled_feature_cols),
+  center = as.numeric(attr(fig5_composition_matrix, "scaled:center")),
+  scale = as.numeric(attr(fig5_composition_matrix, "scaled:scale"))
+)
+
+# Candidate k values are evaluated without response, treatment, or time point.
+set.seed(fig5_seed)
+fig5_selection_index <- sample(
+  seq_len(nrow(fig5_composition_matrix)),
+  min(nrow(fig5_composition_matrix), fig5_k_selection_max_cells)
+)
+fig5_selection_matrix <- fig5_composition_matrix[
+  fig5_selection_index, , drop = FALSE
+]
+fig5_unique_compositions <- nrow(unique(as.data.frame(fig5_selection_matrix)))
+fig5_k_candidates_evaluated <- fig5_k_candidates[
+  fig5_k_candidates <= fig5_unique_compositions
+]
+if (length(fig5_k_candidates_evaluated) < 2) {
+  stop("Too few unique neighbourhood compositions for k model selection.")
+}
+
+fig5_choose2 <- function(x) x * (x - 1) / 2
+
+fig5_adjusted_rand_index <- function(x, y) {
+  tab <- table(x, y)
+  n <- sum(tab)
+  if (n < 2) return(NA_real_)
+  index <- sum(fig5_choose2(tab))
+  row_index <- sum(fig5_choose2(rowSums(tab)))
+  col_index <- sum(fig5_choose2(colSums(tab)))
+  total_pairs <- fig5_choose2(n)
+  expected <- row_index * col_index / total_pairs
+  maximum <- (row_index + col_index) / 2
+  denominator <- maximum - expected
+  if (denominator == 0) return(1)
+  (index - expected) / denominator
+}
+
+fig5_k_models <- list()
+fig5_k_metrics <- purrr::map_dfr(fig5_k_candidates_evaluated, function(k_use) {
+  fits <- purrr::map(seq_len(fig5_k_repeats), function(repeat_id) {
+    set.seed(fig5_seed + 1000 * k_use + repeat_id)
+    kmeans(
+      fig5_selection_matrix,
+      centers = k_use,
+      nstart = fig5_k_nstart_per_repeat,
+      iter.max = 100,
+      algorithm = "Lloyd"
+    )
+  })
+
+  withinss <- vapply(fits, function(fit) fit$tot.withinss, numeric(1))
+  best_fit <- fits[[which.min(withinss)]]
+  fig5_k_models[[as.character(k_use)]] <<- best_fit
+
+  fit_pairs <- utils::combn(seq_along(fits), 2)
+  stability_ari <- mean(apply(fit_pairs, 2, function(pair_id) {
+    fig5_adjusted_rand_index(
+      fits[[pair_id[[1]]]]$cluster,
+      fits[[pair_id[[2]]]]$cluster
+    )
+  }))
+
+  # Keep all clusters represented in the silhouette subsample.
+  per_cluster <- ceiling(fig5_silhouette_max_cells / k_use)
+  silhouette_index <- unlist(lapply(
+    split(seq_len(nrow(fig5_selection_matrix)), best_fit$cluster),
+    function(index) sample(index, min(length(index), per_cluster))
+  ))
+  if (length(silhouette_index) > fig5_silhouette_max_cells) {
+    silhouette_index <- sample(silhouette_index, fig5_silhouette_max_cells)
+  }
+  silhouette_values <- cluster::silhouette(
+    best_fit$cluster[silhouette_index],
+    dist(fig5_selection_matrix[silhouette_index, , drop = FALSE])
+  )
+
+  tibble(
+    k = k_use,
+    mean_silhouette = mean(silhouette_values[, "sil_width"]),
+    stability_ARI = stability_ari,
+    relative_withinss = best_fit$tot.withinss / best_fit$totss,
+    min_cluster_fraction = min(table(best_fit$cluster)) /
+      length(best_fit$cluster)
+  )
+})
+
+fig5_k_metrics <- fig5_k_metrics %>%
+  mutate(variance_explained = 1 - relative_withinss)
+
+fig5_k_eligible <- fig5_k_metrics %>%
+  filter(
+    stability_ARI >= fig5_min_stability_ari,
+    min_cluster_fraction >= fig5_min_cluster_fraction
+  )
+
+if (length(fig5_k_override) != 1) {
+  stop("fig5_k_override must contain exactly one value.")
+}
+
+if (!is.na(fig5_k_override)) {
+  if (fig5_k_override != as.integer(fig5_k_override) ||
+      !fig5_k_override %in% fig5_k_candidates_evaluated) {
+    stop(
+      "fig5_k_override must be NA or one of the evaluated values: ",
+      paste(fig5_k_candidates_evaluated, collapse = ", ")
+    )
+  }
+  fig5_k_selected <- as.integer(fig5_k_override)
+  fig5_k_selection_method <- "manual override"
+} else if (nrow(fig5_k_eligible) == 0) {
+  warning(
+    "No k met both stability and minimum-size thresholds; selecting the ",
+    "solution with the best combined silhouette and stability rank."
+  )
+  fig5_k_selected <- fig5_k_metrics %>%
+    mutate(
+      selection_rank = min_rank(desc(mean_silhouette)) +
+        min_rank(desc(stability_ARI))
+    ) %>%
+    arrange(selection_rank, k) %>%
+    slice(1) %>%
+    pull(k)
+  fig5_k_selection_method <- "combined silhouette-stability fallback"
+} else {
+  fig5_k_selected <- fig5_k_eligible %>%
+    arrange(desc(mean_silhouette), desc(stability_ARI), k) %>%
+    slice(1) %>%
+    pull(k)
+  fig5_k_selection_method <- "highest silhouette among stable solutions"
+}
+
+fig5_k_metrics <- fig5_k_metrics %>%
+  mutate(
+    eligible = stability_ARI >= fig5_min_stability_ari &
+      min_cluster_fraction >= fig5_min_cluster_fraction,
+    selected = k == fig5_k_selected
+  )
+message(
+  "Selected ", fig5_k_selected, " CosMx neighbourhoods from k = ",
+  min(fig5_k_candidates_evaluated), ":", max(fig5_k_candidates_evaluated),
+  " using ", fig5_k_selection_method, "."
+)
+
+# Match the IMC workflow by fitting the selected k on the complete scaled matrix
+# with 50 random starts.
+set.seed(fig5_seed)
+fig5_kmeans <- kmeans(
+  fig5_composition_matrix,
+  centers = fig5_k_selected,
+  nstart = fig5_final_nstart,
+  iter.max = 100,
+  algorithm = "Lloyd"
+)
+
+p_fig5_k_selection <- fig5_k_metrics %>%
+  select(
+    k, variance_explained, mean_silhouette, stability_ARI,
+    min_cluster_fraction
+  ) %>%
+  pivot_longer(-k, names_to = "metric", values_to = "value") %>%
+  ggplot(aes(k, value)) +
+  geom_line(color = "grey35") +
+  geom_point(aes(color = k == fig5_k_selected), size = 2) +
+  geom_vline(
+    xintercept = fig5_k_selected,
+    color = "#B2182B",
+    linetype = 2,
+    linewidth = 0.4
+  ) +
+  facet_wrap(~metric, scales = "free_y", ncol = 1) +
+  scale_color_manual(values = c(`FALSE` = "grey35", `TRUE` = "#B2182B")) +
+  scale_x_continuous(breaks = fig5_k_candidates_evaluated) +
+  theme_bw(base_size = 9) +
+  theme(panel.grid.minor = element_blank(), legend.position = "none") +
+  labs(x = "Number of neighbourhoods (k)", y = NULL)
+p_fig5_k_selection
+
+fig5_neighbourhood_assignments <- fig5_neighbour_composition %>%
+  transmute(
+    cell,
+    n_neighbours,
+    CosMx_neighbourhood = paste0("CN", fig5_kmeans$cluster)
+  )
+
+# Report isolated cells, which are retained with all-zero profiles as in IMC.
+fig5_neighbourhood_qc <- meta_fig5 %>%
+  select(cell, Group, SpatialUnit) %>%
+  left_join(
+    fig5_neighbourhood_assignments %>% select(cell, n_neighbours),
+    by = "cell"
+  ) %>%
+  group_by(Group, SpatialUnit) %>%
+  summarise(
+    n_cells_total = n(),
+    n_cells_with_neighbours = sum(n_neighbours > 0),
+    n_isolated_cells = sum(n_neighbours == 0),
+    fraction_isolated = mean(n_neighbours == 0),
+    .groups = "drop"
+  )
+
+# K-means centers are z-scores and are not directly interpretable. Summarise the
+# corresponding unscaled neighbour proportions after assigning cells to CNs.
+fig5_cluster_profiles <- fig5_neighbour_composition %>%
+  left_join(
+    fig5_neighbourhood_assignments %>%
+      select(cell, CosMx_neighbourhood),
+    by = "cell"
+  ) %>%
+  pivot_longer(
+    starts_with("ct__"),
+    names_to = "celltype_fig5",
+    values_to = "mean_proportion"
+  ) %>%
+  mutate(celltype_fig5 = sub("^ct__", "", celltype_fig5)) %>%
+  group_by(CosMx_neighbourhood, celltype_fig5) %>%
+  summarise(
+    mean_proportion = mean(mean_proportion),
+    .groups = "drop"
+  )
+
+# Select the cluster that is both abundant and diverse for the six lineages in
+# IMC CN5. Response and time point are not used in this selection.
+fig5_cn5_cluster_scores <- fig5_cluster_profiles %>%
+  filter(celltype_fig5 %in% fig5_cn5_lineages) %>%
+  group_by(CosMx_neighbourhood) %>%
+  summarise(
+    CN5_lineage_fraction = sum(mean_proportion),
+    CN5_lineages_present = sum(mean_proportion >= 0.01),
+    IgA_fraction = sum(mean_proportion[celltype_fig5 %in% c(
+      "Non-resident IgA+ plasma cells",
+      "Tissue-resident IgA+ plasma cells"
+    )]),
+    CN5_score = CN5_lineage_fraction *
+      CN5_lineages_present / length(fig5_cn5_lineages),
+    .groups = "drop"
+  ) %>%
+  filter(IgA_fraction >= 0.005) %>%
+  arrange(desc(CN5_score))
+
+if (nrow(fig5_cn5_cluster_scores) == 0) {
+  stop("None of the expected CN5 lineages were found after label harmonisation.")
+}
+fig5_cn5_cluster <- fig5_cn5_cluster_scores$CosMx_neighbourhood[[1]]
+
+fig5_cell_metadata <- meta_fig5 %>%
+  left_join(fig5_neighbourhood_assignments, by = "cell") %>%
+  mutate(CN5_like = CosMx_neighbourhood == fig5_cn5_cluster)
+
+# Absolute number of included focal cells assigned to each neighbourhood. These
+# are raw cell counts, not neighbour occurrences or patient-normalised values.
+fig5_cluster_absolute_counts <- fig5_cell_metadata %>%
+  filter(!is.na(CosMx_neighbourhood)) %>%
+  count(CosMx_neighbourhood, celltype_fig5, name = "n_cells") %>%
+  complete(
+    CosMx_neighbourhood = paste0("CN", seq_len(fig5_k_selected)),
+    celltype_fig5 = unique(meta_fig5$celltype_fig5),
+    fill = list(n_cells = 0)
+  )
+
+fig5_other_celltype_order <- fig5_cluster_absolute_counts %>%
+  filter(!celltype_fig5 %in% fig5_cn5_lineages) %>%
+  group_by(celltype_fig5) %>%
+  summarise(total_cells = sum(n_cells), .groups = "drop") %>%
+  arrange(desc(total_cells), celltype_fig5) %>%
+  pull(celltype_fig5)
+
+fig5_absolute_celltype_order <- c(
+  fig5_cn5_lineages[fig5_cn5_lineages %in% meta_fig5$celltype_fig5],
+  fig5_other_celltype_order
+)
+fig5_cn_order <- paste0("CN", seq_len(fig5_k_selected))
+
+fig5_cluster_absolute_counts <- fig5_cluster_absolute_counts %>%
+  mutate(
+    celltype_fig5 = factor(
+      celltype_fig5,
+      levels = rev(fig5_absolute_celltype_order)
+    ),
+    neighbourhood_label = if_else(
+      CosMx_neighbourhood == fig5_cn5_cluster,
+      paste0(CosMx_neighbourhood, " (CN5-like)"),
+      CosMx_neighbourhood
+    ),
+    neighbourhood_label = factor(
+      neighbourhood_label,
+      levels = if_else(
+        fig5_cn_order == fig5_cn5_cluster,
+        paste0(fig5_cn_order, " (CN5-like)"),
+        fig5_cn_order
+      )
+    )
+  )
+
+fig5_count_text_threshold <- stats::quantile(
+  fig5_cluster_absolute_counts$n_cells[
+    fig5_cluster_absolute_counts$n_cells > 0
+  ],
+  0.70,
+  na.rm = TRUE
+)
+
+#### Figure 4A - CosMx CN composition heatmap ####
+# Match IMC Figure 3A: absolute cell counts as input, row-scaled colors,
+# Euclidean row clustering, fixed CN order, and total cells per CN on top.
+fig5A_celltype_order <- unique(dplyr::recode(
+  fig5_absolute_celltype_order,
+  !!!clean.cosmx.celltype,
+  .default = fig5_absolute_celltype_order
+))
+
+fig5A_matrix <- fig5_cluster_absolute_counts %>%
+  mutate(
+    celltype_display = dplyr::recode(
+      as.character(celltype_fig5),
+      !!!clean.cosmx.celltype,
+      .default = as.character(celltype_fig5)
+    )
+  ) %>%
+  group_by(celltype_display, CosMx_neighbourhood) %>%
+  summarise(n_cells = sum(n_cells), .groups = "drop") %>%
+  transmute(
+    celltype_display,
+    CosMx_neighbourhood = as.character(CosMx_neighbourhood),
+    n_cells
+  ) %>%
+  pivot_wider(
+    names_from = CosMx_neighbourhood,
+    values_from = n_cells,
+    values_fill = 0
+  ) %>%
+  arrange(match(celltype_display, fig5A_celltype_order)) %>%
+  column_to_rownames("celltype_display") %>%
+  as.matrix()
+
+fig5A_matrix <- fig5A_matrix[, fig5_cn_order, drop = FALSE]
+colnames(fig5A_matrix) <- sub("^CN", "", colnames(fig5A_matrix))
+
+fig5A_annotation_col <- data.frame(
+  `Cell count` = colSums(fig5A_matrix),
+  row.names = colnames(fig5A_matrix),
+  check.names = FALSE
+)
+
+fig5A_scaled_matrix <- t(scale(t(fig5A_matrix)))
+fig5A_scaled_matrix[!is.finite(fig5A_scaled_matrix)] <- 0
+
+p_fig5A <- pheatmap::pheatmap(
+  fig5A_scaled_matrix,
+  clustering_distance_rows = "euclidean",
+  fontsize = 8,
+  treeheight_row = 20,
+  treeheight_col = 20,
+  cellheight = 10,
+  cellwidth = 10,
+  color = colorRampPalette(c("#2c7bb6", "white", "#d7191c"))(101),
+  scale = "none",
+  angle_col = 0,
+  cluster_cols = FALSE,
+  annotation_col = fig5A_annotation_col,
+  annotation_legend = TRUE,
+  annotation_names_col = FALSE,
+  silent = TRUE
+)
+p_fig5A
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_Fig5A_CosMx_CN_composition_heatmap.pdf")
+  ),
+  p_fig5A$gtable,
+  width = max(5, 0.45 * fig5_k_selected),
+  height = 4
+)
+
+#### Figure S4B - Absolute cell counts per CN ####
+p_fig5_check_absolute_counts <- ggplot(
+  fig5_cluster_absolute_counts,
+  aes(neighbourhood_label, celltype_fig5, fill = n_cells)
+) +
+  geom_tile(color = "white", linewidth = 0.15) +
+  geom_text(
+    aes(
+      label = if_else(n_cells == 0, "", scales::comma(n_cells)),
+      color = n_cells >= fig5_count_text_threshold
+    ),
+    size = 2
+  ) +
+  scale_fill_viridis_c(
+    trans = scales::transform_log1p(),
+    option = "C",
+    name = "Cell count"
+  ) +
+  scale_color_manual(values = c(`FALSE` = "black", `TRUE` = "white")) +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.title = element_blank(),
+    legend.position = "right"
+  ) +
+  guides(color = "none")
+p_fig5_check_absolute_counts
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_FigS5B_QC_CN_absolute_cell_counts.pdf")
+  ),
+  p_fig5_check_absolute_counts,
+  width = max(8, 0.65 * fig5_k_selected),
+  height = max(6, 0.30 * length(fig5_absolute_celltype_order))
+)
+
+#### Figure 4B - Cross-platform IMC-CosMx CN similarity ####
+fig5_imc_spe_file <- file.path(
+  out_dir_files,
+  "20260910_spe_expansion.rds"
+)
+if (!file.exists(fig5_imc_spe_file)) {
+  stop(
+    "IMC spe object not found at: ",
+    fig5_imc_spe_file,
+    ". Copy 20260910_spe_expansion.rds to out_dir_files before running Figure 4."
+  )
+}
+fig5_imc_spe <- readRDS(fig5_imc_spe_file)
+
+fig5_harmonise_imc_celltype <- function(x) {
+  case_when(
+    str_detect(x, regex("macroph", ignore_case = TRUE)) ~ "Macrophages",
+    x == "Monocytes" ~ "Monocytes",
+    x %in% c("cDCs", "cDCs activating T cells") ~ "Dendritic cells",
+    str_detect(x, regex("PMN", ignore_case = TRUE)) ~ "Neutrophils",
+    str_detect(x, regex("IgA.*plasma", ignore_case = TRUE)) ~
+      "IgA+ plasma cells",
+    x == "Effector CD4+ T cells" ~ "CD4+ T cells",
+    x %in% c(
+      "Effector CD8+ T cells",
+      "Tissue-resident intra-epithelial CD8+ T cells"
+    ) ~ "CD8+ T cells",
+    x == "Fibroblasts" ~ "Fibroblasts",
+    x == "HLA-DR- Ki-67+ epithelial cells" ~ "Cycling epithelial cells",
+    x %in% c(
+      "HLA-DR+ Ki-67- epithelial cells",
+      "HLA-DR+ Ki-67+ epithelial cells"
+    ) ~ "Inflammatory epithelial cells",
+    str_detect(x, regex("epithelial|enterocyte", ignore_case = TRUE)) ~
+      "Epithelial cells",
+    TRUE ~ NA_character_
+  )
+}
+
+fig5_harmonise_cosmx_celltype <- function(x) {
+  case_when(
+    str_detect(x, regex("macroph", ignore_case = TRUE)) ~ "Macrophages",
+    x == "Monocytes" ~ "Monocytes",
+    x == "Dendritic cells" ~ "Dendritic cells",
+    x == "Neutrophils" ~ "Neutrophils",
+    x %in% c(
+      "Tissue-resident IgA+ plasma cells",
+      "Non-resident IgA+ plasma cells"
+    ) ~ "IgA+ plasma cells",
+    x == "CD4+ T cells" ~ "CD4+ T cells",
+    x == "CD8+ T cells" ~ "CD8+ T cells",
+    x == "Fibroblasts" ~ "Fibroblasts",
+    x == "Cycling epithelial cells" ~ "Cycling epithelial cells",
+    x == "Inflammatory epithelial cells" ~ "Inflammatory epithelial cells",
+    str_detect(
+      x,
+      regex(
+        "colonocyte|epithelial|goblet|enteroendocrine|regenerative crypt|^M cells$",
+        ignore_case = TRUE
+      )
+    ) ~ "Epithelial cells",
+    TRUE ~ NA_character_
+  )
+}
+
+fig5_imc_meta <- as.data.frame(SummarizedExperiment::colData(fig5_imc_spe)) %>%
+  transmute(
+    original_celltype = as.character(celltype),
+    IMC_neighbourhood = paste0("IMC CN", as.character(cn_celltypes)),
+    shared_celltype = fig5_harmonise_imc_celltype(original_celltype)
+  )
+
+fig5_cosmx_similarity_meta <- fig5_cell_metadata %>%
+  filter(!is.na(CosMx_neighbourhood)) %>%
+  transmute(
+    original_celltype = as.character(celltype_fig5),
+    CosMx_neighbourhood,
+    shared_celltype = fig5_harmonise_cosmx_celltype(original_celltype)
+  )
+
+fig5_celltype_harmonisation <- bind_rows(
+  fig5_imc_meta %>%
+    distinct(original_celltype, shared_celltype) %>%
+    mutate(platform = "IMC"),
+  fig5_cosmx_similarity_meta %>%
+    distinct(original_celltype, shared_celltype) %>%
+    mutate(platform = "CosMx")
+) %>%
+  arrange(platform, shared_celltype, original_celltype)
+
+fig5_shared_celltypes <- intersect(
+  unique(na.omit(fig5_imc_meta$shared_celltype)),
+  unique(na.omit(fig5_cosmx_similarity_meta$shared_celltype))
+)
+if (length(fig5_shared_celltypes) < 6) {
+  stop(
+    "Fewer than six harmonized cell types are shared between IMC and CosMx. ",
+    "Inspect fig5_celltype_harmonisation before calculating similarity."
+  )
+}
+
+fig5_imc_cn_levels <- paste0(
+  "IMC CN",
+  sort(unique(as.integer(as.character(fig5_imc_spe$cn_celltypes))))
+)
+fig5_cosmx_cn_levels <- paste0("CN", seq_len(fig5_k_selected))
+
+fig5_imc_profiles <- fig5_imc_meta %>%
+  filter(shared_celltype %in% fig5_shared_celltypes) %>%
+  count(IMC_neighbourhood, shared_celltype, name = "n_cells") %>%
+  complete(
+    IMC_neighbourhood = fig5_imc_cn_levels,
+    shared_celltype = fig5_shared_celltypes,
+    fill = list(n_cells = 0)
+  ) %>%
+  group_by(IMC_neighbourhood) %>%
+  mutate(proportion = n_cells / sum(n_cells)) %>%
+  ungroup()
+
+fig5_cosmx_profiles <- fig5_cosmx_similarity_meta %>%
+  filter(shared_celltype %in% fig5_shared_celltypes) %>%
+  count(CosMx_neighbourhood, shared_celltype, name = "n_cells") %>%
+  complete(
+    CosMx_neighbourhood = fig5_cosmx_cn_levels,
+    shared_celltype = fig5_shared_celltypes,
+    fill = list(n_cells = 0)
+  ) %>%
+  group_by(CosMx_neighbourhood) %>%
+  mutate(proportion = n_cells / sum(n_cells)) %>%
+  ungroup()
+
+fig5_imc_profile_matrix <- fig5_imc_profiles %>%
+  select(shared_celltype, IMC_neighbourhood, proportion) %>%
+  pivot_wider(names_from = IMC_neighbourhood, values_from = proportion) %>%
+  arrange(match(shared_celltype, fig5_shared_celltypes)) %>%
+  tibble::column_to_rownames("shared_celltype") %>%
+  as.matrix()
+
+fig5_cosmx_profile_matrix <- fig5_cosmx_profiles %>%
+  select(shared_celltype, CosMx_neighbourhood, proportion) %>%
+  pivot_wider(names_from = CosMx_neighbourhood, values_from = proportion) %>%
+  arrange(match(shared_celltype, fig5_shared_celltypes)) %>%
+  tibble::column_to_rownames("shared_celltype") %>%
+  as.matrix()
+
+fig5_imc_profile_matrix <- fig5_imc_profile_matrix[
+  fig5_shared_celltypes, fig5_imc_cn_levels, drop = FALSE
+]
+fig5_cosmx_profile_matrix <- fig5_cosmx_profile_matrix[
+  fig5_shared_celltypes, fig5_cosmx_cn_levels, drop = FALSE
+]
+
+fig5_similarity_rho <- cor(
+  fig5_imc_profile_matrix,
+  fig5_cosmx_profile_matrix,
+  method = "spearman"
+)
+if (any(!is.finite(fig5_similarity_rho))) {
+  stop(
+    "At least one neighbourhood has an undefined similarity. Check whether it ",
+    "contains any cells from the harmonized cell-type set."
+  )
+}
+
+# One-sided empirical null: shuffle the correspondence between shared cell types.
+fig5_similarity_permutations <- 5000
+fig5_similarity_exceedances <- matrix(
+  0L,
+  nrow = nrow(fig5_similarity_rho),
+  ncol = ncol(fig5_similarity_rho),
+  dimnames = dimnames(fig5_similarity_rho)
+)
+set.seed(fig5_seed)
+for (permutation_id in seq_len(fig5_similarity_permutations)) {
+  shuffled_cosmx <- fig5_cosmx_profile_matrix[
+    sample(seq_len(nrow(fig5_cosmx_profile_matrix))), , drop = FALSE
+  ]
+  shuffled_rho <- cor(
+    fig5_imc_profile_matrix,
+    shuffled_cosmx,
+    method = "spearman"
+  )
+  fig5_similarity_exceedances <- fig5_similarity_exceedances +
+    (shuffled_rho >= fig5_similarity_rho)
+}
+fig5_similarity_p <- (fig5_similarity_exceedances + 1) /
+  (fig5_similarity_permutations + 1)
+
+fig5_similarity_results <- as.data.frame(as.table(fig5_similarity_rho)) %>%
+  rename(
+    IMC_neighbourhood = Var1,
+    CosMx_neighbourhood = Var2,
+    rho = Freq
+  ) %>%
+  mutate(
+    IMC_neighbourhood = as.character(IMC_neighbourhood),
+    CosMx_neighbourhood = as.character(CosMx_neighbourhood),
+    p_empirical = as.vector(fig5_similarity_p),
+    FDR = p.adjust(p_empirical, method = "BH")
+  )
+
+fig5_best_cosmx_for_imc <- setNames(
+  colnames(fig5_similarity_rho)[
+    max.col(fig5_similarity_rho, ties.method = "first")
+  ],
+  rownames(fig5_similarity_rho)
+)
+fig5_best_imc_for_cosmx <- setNames(
+  rownames(fig5_similarity_rho)[
+    max.col(t(fig5_similarity_rho), ties.method = "first")
+  ],
+  colnames(fig5_similarity_rho)
+)
+
+fig5_similarity_results <- fig5_similarity_results %>%
+  mutate(
+    reciprocal_best =
+      fig5_best_cosmx_for_imc[IMC_neighbourhood] == CosMx_neighbourhood &
+      fig5_best_imc_for_cosmx[CosMx_neighbourhood] == IMC_neighbourhood,
+    selected_CN5_pair =
+      IMC_neighbourhood == "IMC CN5" &
+      CosMx_neighbourhood == fig5_cn5_cluster,
+    significance = case_when(
+      FDR < 0.001 ~ "***",
+      FDR < 0.01 ~ "**",
+      FDR < 0.05 ~ "*",
+      TRUE ~ ""
+    ),
+    tile_label = sprintf("%.2f", rho)
+  )
+
+fig5_cn5_similarity <- fig5_similarity_results %>%
+  filter(selected_CN5_pair)
+if (nrow(fig5_cn5_similarity) != 1) {
+  stop("Could not uniquely identify the IMC CN5-CosMx CN5-like comparison.")
+}
+
+readr::write_csv(
+  fig5_similarity_results,
+  file.path(
+    out_dir_files,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_Fig5B_IMC_CosMx_CN_similarity.csv")
+  )
+)
+
+fig5_similarity_plot_df <- fig5_similarity_results %>%
+  mutate(
+    CosMx_position = match(CosMx_neighbourhood, fig5_cosmx_cn_levels),
+    IMC_position = length(fig5_imc_cn_levels) + 1L -
+      match(IMC_neighbourhood, fig5_imc_cn_levels)
+  )
+
+p_fig5B <- ggplot(
+  fig5_similarity_plot_df,
+  aes(CosMx_position, IMC_position, fill = rho)
+) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  geom_text(aes(label = tile_label), size = 2.6) +
+  geom_tile(
+    data = function(x) filter(x, selected_CN5_pair),
+    fill = NA,
+    color = "black",
+    linewidth = 0.9
+  ) +
+  geom_point(
+    data = function(x) filter(x, reciprocal_best),
+    aes(x = CosMx_position + 0.34, y = IMC_position + 0.34),
+    shape = 21,
+    fill = "white",
+    color = "black",
+    size = 1.5,
+    stroke = 0.5,
+    inherit.aes = FALSE
+  ) +
+  scale_fill_gradient2(
+    low = "#2166AC",
+    mid = "white",
+    high = "#B2182B",
+    midpoint = 0,
+    limits = c(-1, 1),
+    name = expression(Spearman~rho)
+  ) +
+  scale_x_continuous(
+    breaks = seq_along(fig5_cosmx_cn_levels),
+    labels = sub("^CN", "", fig5_cosmx_cn_levels),
+    expand = expansion(add = 0.5)
+  ) +
+  scale_y_continuous(
+    breaks = seq_along(fig5_imc_cn_levels),
+    labels = rev(sub("^IMC CN", "", fig5_imc_cn_levels)),
+    expand = expansion(add = 0.5)
+  ) +
+  coord_equal() +
+  theme_bw(base_size = 9) +
+  theme(
+    panel.grid = element_blank(),
+    axis.ticks = element_blank(),
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.3),
+    plot.caption = element_text(size = 7, hjust = 0)
+  ) +
+  labs(
+    x = "CosMx CN",
+    y = "IMC CN",
+    caption = "Circle: reciprocal best match. Outline: IMC CN5 match."
+  )
+p_fig5B
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_Fig5B_IMC_CosMx_CN_similarity.pdf")
+  ),
+  p_fig5B,
+  width = max(7, 0.65 * fig5_k_selected),
+  height = 6
+)
+
+#### Figure 4C - CN density ####
+if (!exists("cosmx_tissue_area")) {
+  stop(
+    "cosmx_tissue_area is required for CN density. Run the polygon-based ",
+    "CosMx tissue-area section before Figure 5."
+  )
+}
+
+fig5_cn_fov_lookup <- meta_fig5 %>%
+  transmute(
+    sample_id = as.character(sample_id),
+    fov = as.integer(fov),
+    ID.simple,
+    Location,
+    Response.merged = as.character(Response.merged),
+    Group,
+    PairID,
+    ROINumber
+  ) %>%
+  distinct()
+
+fig5_cn_fov_duplicates <- fig5_cn_fov_lookup %>%
+  count(sample_id, fov, name = "n") %>%
+  filter(n > 1)
+if (nrow(fig5_cn_fov_duplicates) > 0) {
+  stop("Some sample_id + fov combinations map to multiple clinical samples.")
+}
+
+fig5_cn_fov_area <- cosmx_tissue_area %>%
+  transmute(
+    sample_id = as.character(sample_id),
+    fov = as.integer(fov),
+    tissue_area_mm2
+  ) %>%
+  distinct() %>%
+  inner_join(fig5_cn_fov_lookup, by = c("sample_id", "fov")) %>%
+  filter(is.finite(tissue_area_mm2), tissue_area_mm2 > 0)
+
+fig5_cn_fov_counts <- fig5_cell_metadata %>%
+  filter(!is.na(CosMx_neighbourhood)) %>%
+  transmute(
+    sample_id = as.character(sample_id),
+    fov = as.integer(fov),
+    CosMx_neighbourhood
+  ) %>%
+  count(sample_id, fov, CosMx_neighbourhood, name = "N_cells")
+
+# Add explicit zero counts for CNs absent from an analysed FOV.
+fig5_cn_density_fov <- fig5_cn_fov_area %>%
+  tidyr::crossing(CosMx_neighbourhood = fig5_cn_order) %>%
+  left_join(
+    fig5_cn_fov_counts,
+    by = c("sample_id", "fov", "CosMx_neighbourhood")
+  ) %>%
+  mutate(
+    N_cells = replace_na(N_cells, 0L),
+    density = N_cells / tissue_area_mm2
+  )
+
+# Plotting retains patient-location observations, matching the IMC figure.
+fig5_cn_density_plot <- fig5_cn_density_fov %>%
+  group_by(
+    ID.simple, Location, Response.merged, Group, PairID,
+    CosMx_neighbourhood
+  ) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    density = N_cells / tissue_area_mm2,
+    n_FOV = n_distinct(paste(sample_id, fov)),
+    n_ROI = n_distinct(ROINumber),
+    .groups = "drop"
+  ) %>%
+  filter(is.finite(density))
+
+# Statistical inference uses exactly one area-weighted density per patient.
+fig5_cn_density_stats_data <- fig5_cn_density_fov %>%
+  group_by(ID.simple, Response.merged, Group, CosMx_neighbourhood) %>%
+  summarise(
+    N_cells = sum(N_cells),
+    tissue_area_mm2 = sum(tissue_area_mm2),
+    density = N_cells / tissue_area_mm2,
+    n_locations = n_distinct(Location),
+    n_FOV = n_distinct(paste(sample_id, fov)),
+    .groups = "drop"
+  ) %>%
+  filter(is.finite(density))
+
+fig5_paired_wilcox_cn <- function(d, g1, g2) {
+  wide <- d %>%
+    filter(Group %in% c(g1, g2)) %>%
+    mutate(Group = as.character(Group)) %>%
+    select(CosMx_neighbourhood, ID.simple, Group, density) %>%
+    pivot_wider(names_from = Group, values_from = density) %>%
+    filter(!is.na(.data[[g1]]), !is.na(.data[[g2]]))
+
+  wide %>%
+    group_by(CosMx_neighbourhood) %>%
+    summarise(
+      n_pairs = n(),
+      p = if (n() >= 2) {
+        wilcox.test(
+          .data[[g1]], .data[[g2]],
+          paired = TRUE,
+          exact = FALSE
+        )$p.value
+      } else {
+        NA_real_
+      },
+      .groups = "drop"
+    ) %>%
+    filter(!is.na(p)) %>%
+    mutate(group1 = g1, group2 = g2)
+}
+
+fig5_cn_stats_resp <- fig5_paired_wilcox_cn(
+  fig5_cn_density_stats_data,
+  "Responder W0", "Responder W24"
+) %>%
+  mutate(contrast = "Resp_W0_vs_W24")
+
+fig5_cn_stats_nonresp <- fig5_paired_wilcox_cn(
+  fig5_cn_density_stats_data,
+  "Non-responder W0", "Non-responder TF"
+) %>%
+  mutate(contrast = "Nonresp_W0_vs_TF")
+
+fig5_cn_stats_between <- fig5_cn_density_stats_data %>%
+  group_by(CosMx_neighbourhood) %>%
+  rstatix::pairwise_wilcox_test(
+    density ~ Group,
+    comparisons = list(
+      c("Responder W0", "Non-responder W0"),
+      c("Responder W24", "Non-responder TF")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" & group2 == "Non-responder W0" ~
+        "Resp_vs_Nonresp_W0",
+      group1 == "Responder W24" & group2 == "Non-responder TF" ~
+        "Resp_vs_Nonresp_End",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+fig5_cn_stats_hc <- fig5_cn_density_stats_data %>%
+  group_by(CosMx_neighbourhood) %>%
+  rstatix::pairwise_wilcox_test(
+    density ~ Group,
+    comparisons = list(
+      c("Responder W0", "Healthy control"),
+      c("Responder W24", "Healthy control"),
+      c("Non-responder W0", "Healthy control"),
+      c("Non-responder TF", "Healthy control")
+    ),
+    p.adjust.method = "none",
+    exact = FALSE
+  ) %>%
+  ungroup() %>%
+  mutate(
+    contrast = case_when(
+      group1 == "Responder W0" & group2 == "Healthy control" ~ "Resp_W0_vs_HC",
+      group1 == "Responder W24" & group2 == "Healthy control" ~ "Resp_W24_vs_HC",
+      group1 == "Non-responder W0" & group2 == "Healthy control" ~ "Nonresp_W0_vs_HC",
+      group1 == "Non-responder TF" & group2 == "Healthy control" ~ "Nonresp_TF_vs_HC",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(contrast))
+
+fig5_cn_density_tests <- bind_rows(
+  fig5_cn_stats_resp %>%
+    select(CosMx_neighbourhood, group1, group2, p, contrast),
+  fig5_cn_stats_nonresp %>%
+    select(CosMx_neighbourhood, group1, group2, p, contrast),
+  fig5_cn_stats_between %>%
+    select(CosMx_neighbourhood, group1, group2, p, contrast),
+  fig5_cn_stats_hc %>%
+    select(CosMx_neighbourhood, group1, group2, p, contrast)
+) %>%
+  group_by(contrast) %>%
+  mutate(p.adj = p.adjust(p, method = "BH")) %>%
+  ungroup() %>%
+  mutate(
+    p.label = case_when(
+      p.adj < 0.001 ~ "***",
+      p.adj < 0.01 ~ "**",
+      p.adj < 0.05 ~ "*",
+      TRUE ~ NA_character_
+    )
+  )
+
+fig5_cn_density_y <- fig5_cn_density_plot %>%
+  group_by(CosMx_neighbourhood) %>%
+  summarise(
+    y.max = max(density, na.rm = TRUE),
+    y.min = min(density, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    range = y.max - y.min,
+    range = if_else(range == 0, abs(y.max) * 0.1 + 0.1, range),
+    base = y.max + range * 0.08,
+    step = range * 0.10
+  )
+
+fig5_cn_density_sig <- fig5_cn_density_tests %>%
+  filter(!is.na(p.label)) %>%
+  left_join(fig5_cn_density_y, by = "CosMx_neighbourhood") %>%
+  group_by(CosMx_neighbourhood) %>%
+  mutate(y.position = base + (row_number() - 1) * step) %>%
+  ungroup() %>%
+  mutate(
+    CN_label = if_else(
+      CosMx_neighbourhood == fig5_cn5_cluster,
+      paste0(CosMx_neighbourhood, " (CN5-like)"),
+      CosMx_neighbourhood
+    )
+  )
+
+fig5_cn_density_plot <- fig5_cn_density_plot %>%
+  mutate(
+    CN_label = if_else(
+      CosMx_neighbourhood == fig5_cn5_cluster,
+      paste0(CosMx_neighbourhood, " (CN5-like)"),
+      CosMx_neighbourhood
+    ),
+    CN_label = factor(
+      CN_label,
+      levels = if_else(
+        fig5_cn_order == fig5_cn5_cluster,
+        paste0(fig5_cn_order, " (CN5-like)"),
+        fig5_cn_order
+      )
+    )
+  )
+
+p_fig5E <- ggplot(
+  fig5_cn_density_plot,
+  aes(Group, density)
+) +
+  geom_boxplot(
+    aes(fill = Group),
+    outlier.shape = NA,
+    alpha = 0.25,
+    width = 0.65,
+    linewidth = 0.4,
+    color = "black"
+  ) +
+  scale_fill_manual(values = group_cols, drop = FALSE) +
+  ggnewscale::new_scale_fill() +
+  geom_line(
+    data = function(x) filter(x, !is.na(PairID)),
+    aes(group = interaction(CosMx_neighbourhood, PairID)),
+    color = "grey65",
+    alpha = 0.4
+  ) +
+  geom_point(
+    aes(fill = ID.simple, shape = Response.merged),
+    position = position_jitter(width = 0.15),
+    size = 2.5,
+    alpha = 0.8,
+    stroke = 0
+  ) +
+  scale_fill_manual(
+    values = annotation_colors$ID.simple,
+    name = "Patient",
+    drop = TRUE
+  ) +
+  scale_shape_manual(
+    values = c(
+      "Non-responder" = 22,
+      "Responder" = 23,
+      "Healthy control" = 21
+    ),
+    name = "Response"
+  ) +
+  facet_wrap(~CN_label, scales = "free_y", nrow = 2) +
+  scale_y_continuous(expand = expansion(mult = c(0.03, 0.18))) +
+  coord_cartesian(clip = "off") +
+  theme_bw(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 60, hjust = 1),
+    legend.position = "none",
+    strip.text = element_text(size = 7),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      colour = "black", fill = NA, linewidth = 0.2
+    )
+  ) +
+  labs(x = NULL, y = expression("CN density (cells/mm"^2 * ")"))
+
+if (nrow(fig5_cn_density_sig) > 0) {
+  p_fig5E <- p_fig5E +
+    ggpubr::stat_pvalue_manual(
+      fig5_cn_density_sig,
+      label = "p.label",
+      xmin = "group1",
+      xmax = "group2",
+      y.position = "y.position",
+      tip.length = 0.01,
+      size = 3
+    )
+}
+p_fig5E
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(format(Sys.Date(), "%Y%m%d"), "_Fig5C_CN_density_patient_statistics.pdf")
+  ),
+  p_fig5E,
+  width = max(9, 2.1 * ceiling(fig5_k_selected / 2)),
+  height = 6
+)
+
+#### Figure 4D - Inflammatory pathways inside vs outside CN3 ####
+# Keep patient-locations containing both inside and outside CN3
+# Baseline inflamed R/NR CosMx cells with CN assignments
+fig4_baseline_meta <- fig5_cell_metadata %>%
+  mutate(
+    ID.simple = formatC(as.integer(ID.simple), width = 3, flag = "0"),
+    Week = as.character(Week),
+    Response.merged = as.character(Response.merged),
+    Nancy.merged = as.character(Nancy.merged),
+    Location = as.character(Location),
+    CN3_status = if_else(
+      CosMx_neighbourhood == "CN3",
+      "Inside CN3",
+      "Outside CN3"
+    )
+  ) %>%
+  filter(
+    qcCellsPassed,
+    Week == "0",
+    Nancy.merged == "Inflamed",
+    Response.merged %in% c("Responder", "Non-responder"),
+    !is.na(CosMx_neighbourhood),
+    cell %in% rownames(counts)
+  ) %>%
+  mutate(
+    Response.merged = factor(
+      Response.merged,
+      levels = c("Non-responder", "Responder")
+    ),
+    CN3_status = factor(
+      CN3_status,
+      levels = c("Outside CN3", "Inside CN3")
+    ),
+    PatientLocation = paste(ID.simple, Location, sep = "__")
+  )
+
+# Check included cells and patients
+fig4_baseline_meta %>%
+  count(
+    ID.simple,
+    Response.merged,
+    Location,
+    CN3_status,
+    name = "n_cells"
+  ) %>%
+  arrange(
+    Response.merged,
+    ID.simple,
+    Location,
+    CN3_status
+  ) %>%
+  print()
+
+cat(
+  "Patients:",
+  n_distinct(fig4_baseline_meta$ID.simple),
+  "\nCells:",
+  nrow(fig4_baseline_meta),
+  "\n"
+)
+
+# Pseudobulk helper
+make_fig4_pseudobulk <- function(meta, group_vars) {
+  pb_meta <- meta %>%
+    select(cell, all_of(group_vars)) %>%
+    distinct()
+
+  pb_groups <- pb_meta %>%
+    unite(
+      "pb_id",
+      all_of(group_vars),
+      sep = "__",
+      remove = FALSE
+    ) %>%
+    group_by(pb_id) %>%
+    summarise(
+      across(all_of(group_vars), first),
+      cells = list(cell),
+      n_cells = n(),
+      .groups = "drop"
+    )
+
+  pb_counts <- vapply(
+    pb_groups$cells,
+    function(x) {
+      Matrix::colSums(
+        counts[x, , drop = FALSE]
+      )
+    },
+    numeric(ncol(counts))
+  )
+
+  rownames(pb_counts) <- colnames(counts)
+  colnames(pb_counts) <- pb_groups$pb_id
+
+  list(
+    counts = pb_counts,
+    meta = pb_groups %>%
+      select(-cells) %>%
+      as.data.frame() %>%
+      column_to_rownames("pb_id")
+  )
+}
+
+fig4D_meta <- fig4_baseline_meta %>%
+  mutate(
+    CN3_status = factor(
+      CN3_status,
+      levels = c("Outside CN3", "Inside CN3")
+    ),
+    PatientLocation = paste(ID.simple, Location, sep = "__")
+  ) %>%
+  group_by(PatientLocation) %>%
+  filter(
+    any(CN3_status == "Inside CN3"),
+    any(CN3_status == "Outside CN3")
+  ) %>%
+  ungroup()
+
+# Check cell numbers
+fig4D_counts <- fig4D_meta %>%
+  count(
+    ID.simple,
+    Location,
+    PatientLocation,
+    CN3_status,
+    name = "n_cells"
+  ) %>%
+  arrange(ID.simple, Location, CN3_status)
+
+print(fig4D_counts, n = Inf)
+
+# Patient-location pseudobulk
+fig4D_pb <- make_fig4_pseudobulk(
+  fig4D_meta,
+  c(
+    "ID.simple",
+    "Response.merged",
+    "Location",
+    "PatientLocation",
+    "CN3_status"
+  )
+)
+
+fig4D_pb$meta <- fig4D_pb$meta %>%
+  mutate(
+    CN3_status = factor(
+      CN3_status,
+      levels = c("Outside CN3", "Inside CN3")
+    ),
+    PatientLocation = factor(PatientLocation)
+  )
+
+# Check paired pseudobulk samples
+print(
+  fig4D_pb$meta %>%
+    arrange(PatientLocation, CN3_status)
+)
+
+# edgeR: inside vs outside CN3, paired by patient-location
+fig4D_y <- DGEList(counts = fig4D_pb$counts)
+
+fig4D_keep <- filterByExpr(
+  fig4D_y,
+  group = fig4D_pb$meta$CN3_status,
+  min.count = 3
+)
+
+fig4D_y <- fig4D_y[
+  fig4D_keep,
+  ,
+  keep.lib.sizes = FALSE
+]
+
+fig4D_y <- calcNormFactors(fig4D_y)
+
+fig4D_design <- model.matrix(
+  ~PatientLocation + CN3_status,
+  data = fig4D_pb$meta
+)
+
+fig4D_y <- estimateDisp(
+  fig4D_y,
+  fig4D_design,
+  robust = TRUE
+)
+
+fig4D_fit <- glmQLFit(
+  fig4D_y,
+  fig4D_design,
+  robust = TRUE
+)
+
+fig4D_coef <- grep(
+  "^CN3_statusInside CN3$",
+  colnames(fig4D_design)
+)
+
+if(length(fig4D_coef) != 1) {
+  stop(
+    "Could not uniquely identify the Inside CN3 coefficient in Figure 4D."
+  )
+}
+
+fig4D_test <- glmQLFTest(
+  fig4D_fit,
+  coef = fig4D_coef
+)
+
+fig4D_all_results <- topTags(
+  fig4D_test,
+  n = Inf
+)$table %>%
+  rownames_to_column("gene") %>%
+  as_tibble() %>%
+  arrange(FDR)
+
+# Positive logFC = higher inside CN3
+# Negative logFC = higher outside CN3
+fig4D_ranks <- fig4D_all_results %>%
+  filter(
+    is.finite(logFC),
+    is.finite(F)
+  ) %>%
+  transmute(
+    gene = toupper(gene),
+    rank_score = sign(logFC) * sqrt(F)
+  ) %>%
+  distinct(gene, .keep_all = TRUE) %>%
+  arrange(desc(rank_score))
+
+fig4D_rank_vector <- setNames(
+  fig4D_ranks$rank_score,
+  fig4D_ranks$gene
+)
+
+cat(
+  "Genes in Figure 4D ranked vector:",
+  length(fig4D_rank_vector),
+  "\n"
+)
+
+# Hallmark gene sets
+fig4D_msigdb <- msigdbr::msigdbr(
+  species = "Homo sapiens",
+  collection = "H"
+) %>%
+  transmute(
+    pathway = as.character(gs_name),
+    gene = toupper(as.character(gene_symbol))
+  ) %>%
+  distinct()
+
+fig4D_pathways <- split(
+  fig4D_msigdb$gene,
+  fig4D_msigdb$pathway
+)
+
+# Predefined inflammatory pathways
+fig4D_inflammatory_names <- c(
+  "HALLMARK_INFLAMMATORY_RESPONSE",
+  "HALLMARK_TNFA_SIGNALING_VIA_NFKB",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING",
+  "HALLMARK_IL2_STAT5_SIGNALING",
+  "HALLMARK_COMPLEMENT",
+  "HALLMARK_ALLOGRAFT_REJECTION"
+)
+
+fig4D_pathways_inflammatory <- fig4D_pathways[
+  intersect(
+    fig4D_inflammatory_names,
+    names(fig4D_pathways)
+  )
+]
+
+# Check pathway coverage
+fig4D_overlap <- tibble(
+  pathway = names(fig4D_pathways_inflammatory),
+  n_pathway_genes = lengths(fig4D_pathways_inflammatory),
+  n_measured = vapply(
+    fig4D_pathways_inflammatory,
+    function(x) sum(x %in% names(fig4D_rank_vector)),
+    integer(1)
+  )
+) %>%
+  mutate(
+    coverage = n_measured / n_pathway_genes
+  ) %>%
+  arrange(desc(n_measured))
+
+print(fig4D_overlap, n = Inf)
+
+fig4D_min_genes <- 5
+
+fig4D_testable_names <- fig4D_overlap %>%
+  filter(n_measured >= fig4D_min_genes) %>%
+  pull(pathway)
+
+fig4D_testable_pathways <- fig4D_pathways_inflammatory[
+  fig4D_testable_names
+]
+
+if(length(fig4D_testable_pathways) == 0) {
+  stop(
+    "No inflammatory Hallmark pathways have enough measured genes for Figure 4D."
+  )
+}
+
+# GSEA
+set.seed(123)
+
+fig4D_fgsea <- fgsea::fgseaMultilevel(
+  pathways = fig4D_testable_pathways,
+  stats = fig4D_rank_vector,
+  minSize = fig4D_min_genes,
+  maxSize = 500,
+  eps = 0
+) %>%
+  as_tibble() %>%
+  arrange(
+    padj,
+    desc(abs(NES))
+  ) %>%
+  mutate(
+    pathway_clean = pathway %>%
+      str_remove("^HALLMARK_") %>%
+      str_replace_all("_", " ") %>%
+      str_to_sentence(),
+    direction = if_else(
+      NES > 0,
+      "Inside CN3",
+      "Outside CN3"
+    ),
+    significance = case_when(
+      padj < 0.001 ~ "***",
+      padj < 0.01 ~ "**",
+      padj < 0.05 ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+print(fig4D_fgsea, n = Inf)
+
+# Fixed pathway order for Figures 4D and 4E
+fig4_pathway_order <- c(
+  "Inflammatory response",
+  "Allograft rejection",
+  "Il6 jak stat3 signaling",
+  "Il2 stat5 signaling",
+  "Interferon gamma response",
+  "Complement",
+  "Tnfa signaling via nfkb",
+  "Interferon alpha response"
+)
+
+fig4D_plot_data <- fig4D_fgsea %>%
+  mutate(
+    pathway_clean = factor(
+      pathway_clean,
+      levels = rev(fig4_pathway_order)
+    )
+  )
+
+# Symmetrical NES axis
+fig4D_xlim <- max(
+  abs(fig4D_plot_data$NES),
+  na.rm = TRUE
+) * 1.25
+
+p_fig4D <- ggplot(
+  fig4D_plot_data,
+  aes(
+    x = NES,
+    y = pathway_clean,
+    fill = direction
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = 2,
+    colour = "grey60",
+    linewidth = 0.4
+  ) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(
+      label = significance,
+      x = if_else(
+        NES > 0,
+        NES + 0.06 * fig4D_xlim,
+        NES - 0.06 * fig4D_xlim
+      )
+    ),
+    hjust = if_else(
+      fig4D_plot_data$NES > 0,
+      0,
+      1
+    ),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Inside CN3" = "#B2182B",
+      "Outside CN3" = "#2166AC"
+    )
+  ) +
+  scale_x_continuous(
+    limits = c(
+      -fig4D_xlim,
+      fig4D_xlim
+    ),
+    expand = expansion(
+      mult = c(0.02, 0.02)
+    )
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "top",
+    axis.title.y = element_blank(),
+    plot.margin = margin(
+      t = 5,
+      r = 10,
+      b = 5,
+      l = 5
+    ),
+    plot.subtitle = element_text(
+      size = 10,
+      face = "bold",
+      hjust = 0.5,
+      margin = margin(b = 8)
+    )
+  ) +
+  labs(
+    x = "Normalized enrichment score (NES)",
+    fill = NULL,
+    subtitle = "\u2190 Enriched outside CN3                         Enriched inside CN3 \u2192"
+  )
+
+p_fig4D
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4D_CN3_inside_vs_outside_inflammatory_pathway_GSEA.pdf"
+    )
+  ),
+  p_fig4D,
+  width = 7,
+  height = 5
+)
+
+readr::write_csv(
+  fig4D_fgsea,
+  file.path(
+    out_dir_files,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4D_CN3_inside_vs_outside_inflammatory_pathway_GSEA.csv"
+    )
+  )
+)
+
+# Leading-edge genes
+fig4D_leading_edge <- fig4D_fgsea %>%
+  select(
+    pathway,
+    NES,
+    padj,
+    leadingEdge
+  ) %>%
+  mutate(
+    leading_edge_genes = purrr::map_chr(
+      leadingEdge,
+      ~paste(.x, collapse = ", ")
+    )
+  ) %>%
+  select(-leadingEdge)
+
+print(fig4D_leading_edge, n = Inf)
+
+#### Figure 4E - Inflammatory pathways in CN3: R vs NR ####
+# Restrict baseline inflamed samples to cells inside CN3
+fig4E_meta <- fig4_baseline_meta %>%
+  filter(CN3_status == "Inside CN3") %>%
+  mutate(
+    Response.merged = factor(
+      Response.merged,
+      levels = c(
+        "Non-responder",
+        "Responder"
+      )
+    )
+  )
+
+# Check CN3 cell numbers per patient
+fig4E_counts <- fig4E_meta %>%
+  count(
+    ID.simple,
+    Response.merged,
+    name = "n_CN3_cells"
+  ) %>%
+  arrange(
+    Response.merged,
+    ID.simple
+  )
+
+print(fig4E_counts)
+
+# Patient-level CN3 pseudobulk
+fig4E_pb <- make_fig4_pseudobulk(
+  fig4E_meta,
+  c(
+    "ID.simple",
+    "Response.merged"
+  )
+)
+
+fig4E_pb$meta <- fig4E_pb$meta %>%
+  mutate(
+    Response.merged = factor(
+      Response.merged,
+      levels = c(
+        "Non-responder",
+        "Responder"
+      )
+    )
+  )
+
+# edgeR: responder vs non-responder within CN3
+fig4E_y <- DGEList(
+  counts = fig4E_pb$counts
+)
+
+fig4E_keep <- filterByExpr(
+  fig4E_y,
+  group = fig4E_pb$meta$Response.merged,
+  min.count = 3
+)
+
+fig4E_y <- fig4E_y[
+  fig4E_keep,
+  ,
+  keep.lib.sizes = FALSE
+]
+
+fig4E_y <- calcNormFactors(
+  fig4E_y
+)
+
+fig4E_design <- model.matrix(
+  ~Response.merged,
+  data = fig4E_pb$meta
+)
+
+fig4E_y <- estimateDisp(
+  fig4E_y,
+  fig4E_design,
+  robust = TRUE
+)
+
+fig4E_fit <- glmQLFit(
+  fig4E_y,
+  fig4E_design,
+  robust = TRUE
+)
+
+fig4E_coef <- grep(
+  "^Response.mergedResponder$",
+  colnames(fig4E_design)
+)
+
+if(length(fig4E_coef) != 1) {
+  stop(
+    "Could not uniquely identify the Responder coefficient in Figure 4E."
+  )
+}
+
+fig4E_test <- glmQLFTest(
+  fig4E_fit,
+  coef = fig4E_coef
+)
+
+fig4E_all_results <- topTags(
+  fig4E_test,
+  n = Inf
+)$table %>%
+  rownames_to_column("gene") %>%
+  as_tibble() %>%
+  arrange(FDR)
+
+# Positive logFC/NES = higher/enriched in Responder CN3
+# Negative logFC/NES = higher/enriched in Non-responder CN3
+fig4E_ranks <- fig4E_all_results %>%
+  filter(
+    is.finite(logFC),
+    is.finite(F)
+  ) %>%
+  transmute(
+    gene = toupper(gene),
+    rank_score = sign(logFC) * sqrt(F)
+  ) %>%
+  distinct(
+    gene,
+    .keep_all = TRUE
+  ) %>%
+  arrange(
+    desc(rank_score)
+  )
+
+fig4E_rank_vector <- setNames(
+  fig4E_ranks$rank_score,
+  fig4E_ranks$gene
+)
+
+cat(
+  "Genes in Figure 4E ranked vector:",
+  length(fig4E_rank_vector),
+  "\n"
+)
+
+# Use exactly the same Hallmark pathways as Figure 4D
+fig4E_pathways <- fig4D_pathways_inflammatory
+
+# Check pathway coverage
+fig4E_overlap <- tibble(
+  pathway = names(fig4E_pathways),
+  n_pathway_genes = lengths(fig4E_pathways),
+  n_measured = vapply(
+    fig4E_pathways,
+    function(x) {
+      sum(
+        toupper(x) %in%
+          names(fig4E_rank_vector)
+      )
+    },
+    integer(1)
+  )
+) %>%
+  mutate(
+    coverage =
+      n_measured /
+      n_pathway_genes
+  ) %>%
+  arrange(
+    desc(n_measured)
+  )
+
+print(fig4E_overlap, n = Inf)
+
+# Keep pathways with sufficient measured genes
+fig4E_min_genes <- 5
+
+fig4E_testable_names <- fig4E_overlap %>%
+  filter(
+    n_measured >= fig4E_min_genes
+  ) %>%
+  pull(pathway)
+
+fig4E_testable_pathways <- fig4E_pathways[
+  fig4E_testable_names
+]
+
+if(length(fig4E_testable_pathways) == 0) {
+  stop(
+    "No Figure 4E pathways contain at least ",
+    fig4E_min_genes,
+    " genes represented in the ranked gene list."
+  )
+}
+
+# GSEA
+set.seed(123)
+
+fig4E_fgsea <- fgsea::fgseaMultilevel(
+  pathways = fig4E_testable_pathways,
+  stats = fig4E_rank_vector,
+  minSize = fig4E_min_genes,
+  maxSize = 500,
+  eps = 0
+) %>%
+  as_tibble() %>%
+  arrange(
+    padj,
+    desc(abs(NES))
+  ) %>%
+  mutate(
+    pathway_clean = pathway %>%
+      str_remove("^HALLMARK_") %>%
+      str_replace_all("_", " ") %>%
+      str_to_sentence(),
+    direction = if_else(
+      NES > 0,
+      "Responder",
+      "Non-responder"
+    ),
+    significance = case_when(
+      padj < 0.001 ~ "***",
+      padj < 0.01 ~ "**",
+      padj < 0.05 ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+print(fig4E_fgsea, n = Inf)
+
+# Same pathway order as Figure 4D
+fig4E_plot_data <- fig4E_fgsea %>%
+  mutate(
+    pathway_clean = factor(
+      pathway_clean,
+      levels = rev(
+        fig4_pathway_order
+      )
+    )
+  )
+
+# Symmetrical x-axis range
+fig4E_xlim <- max(
+  abs(fig4E_plot_data$NES),
+  na.rm = TRUE
+) * 1.25
+
+p_fig4E <- ggplot(
+  fig4E_plot_data,
+  aes(x = NES, y = pathway_clean, fill = direction)
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = 2,
+    colour = "grey60",
+    linewidth = 0.4
+  ) +
+  geom_col(width = 0.7) +
+  geom_text(
+    aes(
+      label = significance,
+      x = if_else(
+        NES > 0,
+        NES + 0.06 * fig4E_xlim,
+        NES - 0.06 * fig4E_xlim
+      )
+    ),
+    hjust = if_else(fig4E_plot_data$NES > 0, 0, 1),
+    size = 3.5
+  ) +
+  scale_fill_manual(
+    values = c(
+      "Responder" = unname(
+        annotation_colors$Response.merged["Responder"]
+      ),
+      "Non-responder" = unname(
+        annotation_colors$Response.merged["Non-responder"]
+      )
+    )
+  ) +
+  scale_x_continuous(
+    limits = c(-fig4E_xlim, fig4E_xlim),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    panel.grid.minor = element_blank(),
+    panel.grid.major.y = element_blank(),
+    legend.position = "top",
+    axis.title.y = element_blank(),
+    plot.margin = margin(t = 5, r = 10, b = 5, l = 5)
+  ) +
+  labs(
+    x = "Normalized enrichment score (NES)",
+    fill = NULL,
+    subtitle = "\u2190 Enriched in Non-responder CN3                         Enriched in Responder CN3 \u2192"
+  ) +
+  theme(
+    plot.subtitle = element_text(
+      size = 10,
+      face = "bold",
+      hjust = 0.5,
+      margin = margin(b = 8)
+    )
+  )
+
+p_fig4E
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4E_CN3_R_vs_NR_inflammatory_pathway_GSEA.pdf"
+    )
+  ),
+  p_fig4E,
+  width = 7,
+  height = 5
+)
+
+# Leading-edge genes
+fig4E_leading_edge <- fig4E_fgsea %>%
+  select(
+    pathway,
+    NES,
+    padj,
+    leadingEdge
+  ) %>%
+  mutate(
+    leading_edge_genes = purrr::map_chr(
+      leadingEdge,
+      ~paste(.x, collapse = ", ")
+    )
+  ) %>%
+  select(-leadingEdge)
+
+print(fig4E_leading_edge, n = Inf)
+
+#### Figure 4F - Pathway-related genes in inflammatory pathways within CN3 ####
+# Pathways of interest
+fig4F_pathway_names <- c(
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING",
+  "HALLMARK_IL2_STAT5_SIGNALING",
+  "HALLMARK_TNFA_SIGNALING_VIA_NFKB"
+)
+
+fig4F_pathways <- fig4D_pathways[fig4F_pathway_names]
+
+# Cytokine-related genes, excluding chemokines
+fig4F_cytokine_pattern <- paste0(
+  "^(",
+  paste(
+    c("IFN", "IL[0-9]", "TNF", "TNFSF", "TNFRSF", "CSF", "TGFB", "LIF", "OSM"),
+    collapse = "|"
+  ),
+  ")"
+)
+
+# Identify cytokine-related genes present in selected pathways and CosMx panel
+fig4F_membership <- purrr::imap_dfr(
+  fig4F_pathways,
+  ~tibble(pathway = .y, gene = toupper(.x))
+) %>%
+  filter(grepl(fig4F_cytokine_pattern, gene, ignore.case = TRUE)) %>%
+  filter(!grepl("^(CCL|CXCL)", gene, ignore.case = TRUE)) %>%
+  filter(gene %in% toupper(rownames(fig4E_pb$counts))) %>%
+  distinct()
+
+fig4F_genes <- unique(fig4F_membership$gene)
+
+cat("Cytokine-related genes in Figure 4F:", length(fig4F_genes), "\n")
+print(sort(fig4F_genes))
+
+if(length(fig4F_genes) == 0) {
+  stop("No measured cytokine-related genes found in the selected pathways.")
+}
+
+# Match genes to pseudobulk count matrix
+fig4F_gene_lookup <- tibble(
+  gene_original = rownames(fig4E_pb$counts),
+  gene = toupper(rownames(fig4E_pb$counts))
+) %>%
+  filter(gene %in% fig4F_genes)
+
+# Normalized patient-level CN3 pseudobulk expression
+fig4F_y <- DGEList(counts = fig4E_pb$counts)
+fig4F_y <- calcNormFactors(fig4F_y)
+
+fig4F_logCPM <- cpm(
+  fig4F_y,
+  log = TRUE,
+  prior.count = 1
+)
+
+fig4F_mat <- fig4F_logCPM[
+  fig4F_gene_lookup$gene_original,
+  ,
+  drop = FALSE
+]
+
+rownames(fig4F_mat) <- fig4F_gene_lookup$gene
+
+# Match metadata to matrix columns
+fig4F_sample_meta <- fig4E_pb$meta[
+  colnames(fig4F_mat),
+  ,
+  drop = FALSE
+]
+
+# Order patients: Non-responder first, then Responder
+fig4F_order <- order(
+  fig4F_sample_meta$Response.merged,
+  fig4F_sample_meta$ID.simple
+)
+
+fig4F_mat <- fig4F_mat[, fig4F_order, drop = FALSE]
+fig4F_sample_meta <- fig4F_sample_meta[fig4F_order, , drop = FALSE]
+
+# Patient IDs as column labels
+colnames(fig4F_mat) <- fig4F_sample_meta$ID.simple
+
+# Row z-score across patients
+fig4F_z <- t(scale(t(fig4F_mat)))
+
+# Remove zero-variance genes
+fig4F_keep <- apply(
+  fig4F_z,
+  1,
+  function(x) all(is.finite(x))
+)
+
+fig4F_z <- fig4F_z[fig4F_keep, , drop = FALSE]
+
+cat("Genes retained in heatmap:", nrow(fig4F_z), "\n")
+
+# Response annotation only
+fig4F_annotation_col <- data.frame(
+  Response = fig4F_sample_meta$Response.merged
+)
+
+rownames(fig4F_annotation_col) <- colnames(fig4F_z)
+
+# Use same response colors as other figures
+fig4F_annotation_colors <- list(
+  Response = c(
+    "Responder" = unname(
+      annotation_colors$Response.merged["Responder"]
+    ),
+    "Non-responder" = unname(
+      annotation_colors$Response.merged["Non-responder"]
+    )
+  )
+)
+
+# R vs NR statistics from Figure 4E edgeR model
+fig4F_stats <- fig4E_all_results %>%
+  mutate(gene = toupper(gene)) %>%
+  filter(gene %in% rownames(fig4F_z)) %>%
+  transmute(
+    gene,
+    logFC,
+    p_value = PValue
+  ) %>%
+  mutate(
+    FDR = p.adjust(p_value, method = "BH"),
+    significance = case_when(
+      FDR < 0.001 ~ "***",
+      FDR < 0.01 ~ "**",
+      FDR < 0.05 ~ "*",
+      TRUE ~ ""
+    )
+  )
+
+print(fig4F_stats, n = Inf)
+
+# Add significance stars to gene labels
+fig4F_sig <- setNames(
+  fig4F_stats$significance,
+  fig4F_stats$gene
+)
+
+fig4F_labels <- paste0(
+  rownames(fig4F_z),
+  fig4F_sig[rownames(fig4F_z)]
+)
+
+fig4F_labels[is.na(fig4F_sig[rownames(fig4F_z)])] <-
+  rownames(fig4F_z)[is.na(fig4F_sig[rownames(fig4F_z)])]
+
+# Heatmap
+pdf(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4F_CN3_R_vs_NR_cytokines_heatmap.pdf"
+    )
+  ),
+  width = 7,
+  height = max(5, 0.22 * nrow(fig4F_z) + 2)
+)
+
+pheatmap::pheatmap(
+  fig4F_z,
+  cluster_rows = TRUE,
+  cluster_cols = F,
+  annotation_col = fig4F_annotation_col,
+  annotation_colors = fig4F_annotation_colors,
+  labels_row = fig4F_labels,
+  border_color = NA,
+  fontsize = 9,
+  fontsize_row = 8,
+  fontsize_col = 8,
+  main = "Cytokine-related expression within CN3"
+)
+
+dev.off()
+
+# Export genes, pathway membership and statistics
+fig4F_output <- fig4F_membership %>%
+  filter(gene %in% rownames(fig4F_z)) %>%
+  left_join(fig4F_stats, by = "gene") %>%
+  arrange(FDR, gene)
+
+readr::write_csv(
+  fig4F_output,
+  file.path(
+    out_dir_files,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4F_CN3_R_vs_NR_cytokines.csv"
+    )
+  )
+)
+
+```
+
+
+# Figure (S)5
+```{r}
+#### Figure 5D - Prepare CosMx transcriptional STAT scores ####
+# Settings
+min_cells <- 20
+
+# Hallmark pathways
+hallmark <- msigdbr(
+  species = "Homo sapiens",
+  collection = "H"
+)
+
+pathway_names <- c(
+  "HALLMARK_INTERFERON_ALPHA_RESPONSE",
+  "HALLMARK_INTERFERON_GAMMA_RESPONSE",
+  "HALLMARK_IL6_JAK_STAT3_SIGNALING"
+)
+
+pathway_genes <- hallmark %>%
+  filter(gs_name %in% pathway_names) %>%
+  transmute(
+    pathway = gs_name,
+    gene = gene_symbol
+  ) %>%
+  distinct()
+
+# Keep only genes actually measured by CosMx
+pathway_genes_measured <- pathway_genes %>%
+  filter(gene %in% colnames(norm))
+
+genes_use <- sort(unique(pathway_genes_measured$gene))
+
+cat("\nMeasured genes per pathway:\n")
+
+pathway_genes_measured %>%
+  count(pathway, name = "n_genes") %>%
+  print(n = Inf)
+
+# Prepare baseline inflamed cohort
+metadata_fig4f <- metadata %>%
+  mutate(
+    Week = as.character(Week),
+    ID.simple = as.character(ID.simple),
+    ID.simple = if_else(
+      is.na(ID.simple),
+      NA_character_,
+      formatC(
+        as.integer(ID.simple),
+        width = 3,
+        flag = "0"
+      )
+    )
+  ) %>%
+  filter(
+    Week == "0",
+    Nancy.merged == "Inflamed",
+    Response.merged %in% c(
+      "Responder",
+      "Non-responder"
+    ),
+    !is.na(PatientID),
+    !is.na(celltype_clean),
+    cell %in% rownames(norm)
+  )
+
+# Add ARG1 expression at single-cell level
+metadata_fig4f <- metadata_fig4f %>%
+  mutate(
+    ARG1_expression = as.numeric(
+      norm[cell, "ARG1"]
+    )
+  )
+
+# Define the two populations used in Figure 4F
+metadata_fig4f <- metadata_fig4f %>%
+  mutate(
+    fig4f_celltype = case_when(
+      celltype_clean == "CD8+ T cells" ~
+        "CD8+ T cells",
+
+      celltype_clean == "Neutrophils" &
+        ARG1_expression == 0 ~
+        "ARG1-undetected neutrophils",
+
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(fig4f_celltype))
+
+# Check number of cells
+fig4f_cell_counts <- metadata_fig4f %>%
+  group_by(
+    PatientID,
+    ID.simple,
+    Response.merged,
+    fig4f_celltype
+  ) %>%
+  summarise(
+    n_cells = n(),
+    .groups = "drop"
+  )
+
+cat("\nCell numbers before minimum-cell filtering:\n")
+print(fig4f_cell_counts, n = Inf)
+
+# Keep patient x population combinations with >=20 cells
+fig4f_valid <- fig4f_cell_counts %>%
+  filter(n_cells >= min_cells)
+
+metadata_fig4f <- metadata_fig4f %>%
+  inner_join(
+    fig4f_valid,
+    by = c(
+      "PatientID",
+      "ID.simple",
+      "Response.merged",
+      "fig4f_celltype"
+    )
+  )
+
+cat("\nPatient coverage after >=20-cell filtering:\n")
+
+fig4f_valid %>%
+  group_by(
+    fig4f_celltype,
+    Response.merged
+  ) %>%
+  summarise(
+    n_patients = n_distinct(PatientID),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+# Function to calculate patient-level pathway scores
+#
+# Important:
+# Genes are standardized across patients WITHIN each cell population.
+# Therefore CD8 and neutrophil baseline expression differences do not
+# influence the R vs NR comparison.
+
+calculate_fig4f_scores <- function(metadata_subset, population_name) {
+
+  metadata_subset <- metadata_subset %>%
+    filter(fig4f_celltype == population_name)
+
+  patient_meta <- metadata_subset %>%
+    distinct(
+      PatientID,
+      ID.simple,
+      Response.merged,
+      n_cells
+    ) %>%
+    arrange(PatientID)
+
+  # Expression matrix
+  expr <- norm[
+    metadata_subset$cell,
+    genes_use,
+    drop = FALSE
+  ]
+
+  # Cell -> patient design matrix
+  design <- sparseMatrix(
+    i = seq_len(nrow(metadata_subset)),
+    j = match(
+      metadata_subset$PatientID,
+      patient_meta$PatientID
+    ),
+    x = 1,
+    dims = c(
+      nrow(metadata_subset),
+      nrow(patient_meta)
+    )
+  )
+
+  # Mean normalized expression per patient
+  pb_sum <- t(design) %*% expr
+  pb_n <- Matrix::colSums(design)
+
+  pb_mean <- Diagonal(
+    x = 1 / pb_n
+  ) %*% pb_sum
+
+  pb_mean <- as.matrix(pb_mean)
+
+  rownames(pb_mean) <- patient_meta$PatientID
+  colnames(pb_mean) <- genes_use
+
+  # Z-score each gene across patients within this cell population
+  gene_mean <- colMeans(
+    pb_mean,
+    na.rm = TRUE
+  )
+
+  gene_sd <- apply(
+    pb_mean,
+    2,
+    sd,
+    na.rm = TRUE
+  )
+
+  valid_genes <- is.finite(gene_sd) &
+    gene_sd > 0
+
+  pb_z <- matrix(
+    NA_real_,
+    nrow = nrow(pb_mean),
+    ncol = ncol(pb_mean),
+    dimnames = dimnames(pb_mean)
+  )
+
+  pb_z[, valid_genes] <- sweep(
+    sweep(
+      pb_mean[, valid_genes, drop = FALSE],
+      2,
+      gene_mean[valid_genes],
+      "-"
+    ),
+    2,
+    gene_sd[valid_genes],
+    "/"
+  )
+
+  # Pathway scoring function
+  score_pathway <- function(pathway_name) {
+
+    genes <- pathway_genes_measured %>%
+      filter(pathway == pathway_name) %>%
+      pull(gene) %>%
+      unique()
+
+    genes <- intersect(
+      genes,
+      colnames(pb_z)
+    )
+
+    # Remove genes without usable variation
+    genes <- genes[
+      colSums(
+        !is.na(
+          pb_z[, genes, drop = FALSE]
+        )
+      ) > 0
+    ]
+
+    if(length(genes) == 0) {
+      return(
+        rep(
+          NA_real_,
+          nrow(pb_z)
+        )
+      )
+    }
+
+    rowMeans(
+      pb_z[, genes, drop = FALSE],
+      na.rm = TRUE
+    )
+  }
+
+  patient_meta %>%
+    mutate(
+      celltype = population_name,
+
+      IFNa = score_pathway(
+        "HALLMARK_INTERFERON_ALPHA_RESPONSE"
+      ),
+
+      IFNg = score_pathway(
+        "HALLMARK_INTERFERON_GAMMA_RESPONSE"
+      ),
+
+      IL6_STAT3 = score_pathway(
+        "HALLMARK_IL6_JAK_STAT3_SIGNALING"
+      )
+    )
+}
+
+# Calculate CD8 scores
+fig4f_cd8 <- calculate_fig4f_scores(
+  metadata_subset = metadata_fig4f,
+  population_name = "CD8+ T cells"
+)
+
+# Calculate ARG1-undetected neutrophil scores
+fig4f_neut <- calculate_fig4f_scores(
+  metadata_subset = metadata_fig4f,
+  population_name = "ARG1-undetected neutrophils"
+)
+
+# Combine
+fig4f_pol <- bind_rows(
+  fig4f_cd8,
+  fig4f_neut
+) %>%
+  mutate(
+    ID.simple = as.character(ID.simple),
+
+    Response.merged = factor(
+      Response.merged,
+      levels = c(
+        "Non-responder",
+        "Responder"
+      )
+    ),
+
+    Group = case_when(
+      Response.merged == "Non-responder" ~ "Non-responder W0",
+      Response.merged == "Responder" ~ "Responder W0"
+    ),
+
+    Group = factor(
+      Group,
+      levels = c(
+        "Non-responder W0",
+        "Responder W0"
+      )
+    ),
+
+    celltype = factor(
+      celltype,
+      levels = c(
+        "CD8+ T cells",
+        "ARG1-undetected neutrophils"
+      )
+    ),
+
+    # Combined IFN transcriptional program
+    IFN = rowMeans(
+      cbind(
+        IFNa,
+        IFNg
+      ),
+      na.rm = TRUE
+    ),
+
+    # Same direction as IMC:
+    # positive = STAT3-oriented
+    # negative = IFN/STAT1-oriented
+    STAT_polarization =
+      IL6_STAT3 - IFN
+  ) %>%
+  filter(
+    is.finite(STAT_polarization)
+  )
+
+# Final check
+cat("\nFigure 4F patient-level scores:\n")
+
+fig4f_pol %>%
+  select(
+    PatientID,
+    ID.simple,
+    Response.merged,
+    celltype,
+    n_cells,
+    IFNa,
+    IFNg,
+    IL6_STAT3,
+    IFN,
+    STAT_polarization
+  ) %>%
+  arrange(
+    celltype,
+    Response.merged,
+    ID.simple
+  ) %>%
+  print()
+
+cat("\nFigure 4F patient numbers:\n")
+
+fig4f_pol %>%
+  group_by(
+    celltype,
+    Response.merged
+  ) %>%
+  summarise(
+    n_patients = n_distinct(PatientID),
+    .groups = "drop"
+  ) %>%
+  print(n = Inf)
+
+stats_fig4f_pol <- fig4f_pol %>%
+  group_by(celltype) %>%
+  summarise(
+    n_nonresp = sum(
+      Group == "Non-responder W0"
+    ),
+
+    n_resp = sum(
+      Group == "Responder W0"
+    ),
+
+    mean_nonresp = mean(
+      STAT_polarization[
+        Group == "Non-responder W0"
+      ],
+      na.rm = TRUE
+    ),
+
+    mean_resp = mean(
+      STAT_polarization[
+        Group == "Responder W0"
+      ],
+      na.rm = TRUE
+    ),
+
+    delta_resp_nonresp =
+      mean(
+        STAT_polarization[
+          Group == "Responder W0"
+        ],
+        na.rm = TRUE
+      ) -
+      mean(
+        STAT_polarization[
+          Group == "Non-responder W0"
+        ],
+        na.rm = TRUE
+      ),
+
+    p_raw = if(
+      n_nonresp >= 2 &&
+      n_resp >= 2
+    ) {
+      wilcox.test(
+        STAT_polarization[
+          Group == "Non-responder W0"
+        ],
+        STAT_polarization[
+          Group == "Responder W0"
+        ],
+        exact = FALSE
+      )$p.value
+    } else {
+      NA_real_
+    },
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    p.adj = p.adjust(
+      p_raw,
+      method = "BH"
+    ),
+
+    p.label = paste0(
+      "p = ",
+      format.pval(
+        p.adj,
+        digits = 2,
+        eps = 0.001
+      )
+    ),
+
+    group1 = "Non-responder W0",
+    group2 = "Responder W0"
+  )
+
+cat("\nFigure 4F statistics:\n")
+print(stats_fig4f_pol, n = Inf)
+
+# P-value positions
+y_fig4f_pol <- fig4f_pol %>%
+  group_by(celltype) %>%
+  summarise(
+    y.max = max(
+      STAT_polarization,
+      na.rm = TRUE
+    ),
+
+    y.min = min(
+      STAT_polarization,
+      na.rm = TRUE
+    ),
+
+    .groups = "drop"
+  ) %>%
+  mutate(
+    y.range = y.max - y.min,
+
+    y.range = if_else(
+      y.range == 0,
+      abs(y.max) * 0.1 + 0.1,
+      y.range
+    ),
+
+    y.position =
+      y.max +
+      y.range * 0.12
+  )
+
+stats_fig4f_pol <- stats_fig4f_pol %>%
+  left_join(
+    y_fig4f_pol,
+    by = "celltype"
+  )
+
+# Group colors
+fig4f_group_cols <- c(
+  "Non-responder W0" =
+    unname(
+      annotation_colors$Response.merged[
+        "Non-responder"
+      ]
+    ),
+
+  "Responder W0" =
+    unname(
+      annotation_colors$Response.merged[
+        "Responder"
+      ]
+    )
+)
+
+p_fig4F <- ggplot(
+  fig4f_pol,
+  aes(
+    Group,
+    STAT_polarization
+  )
+) +
+
+  geom_hline(
+    yintercept = 0,
+    linetype = 2,
+    colour = "grey65"
+  ) +
+
+  geom_boxplot(
+    aes(fill = Group),
+    outlier.shape = NA,
+    alpha = 0.25,
+    width = 0.65,
+    linewidth = 0.4,
+    colour = "black"
+  ) +
+
+  geom_point(
+    aes(
+      fill = ID.simple,
+      shape = Response.merged
+    ),
+    position = position_jitter(
+      width = 0.10,
+      height = 0
+    ),
+    size = 2.5,
+    alpha = 0.85,
+    stroke = 0
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      fig4f_group_cols,
+      annotation_colors$ID.simple
+    ),
+    drop = TRUE
+  ) +
+
+  scale_shape_manual(
+    values = c(
+      "Non-responder" = 22,
+      "Responder" = 23
+    ),
+    drop = TRUE
+  ) +
+
+  facet_wrap(
+    ~ celltype,
+    nrow = 1
+  ) +
+
+  scale_y_continuous(
+    expand = expansion(
+      mult = c(
+        0.05,
+        0.22
+      )
+    )
+  ) +
+
+  coord_cartesian(
+    clip = "off"
+  ) +
+
+  theme_bw(
+    base_size = 11
+  ) +
+
+  theme(
+    legend.position = "none",
+
+    panel.grid = element_blank(),
+
+    axis.text.x = element_text(
+      angle = 60,
+      hjust = 1
+    ),
+
+    strip.text = element_text(
+      size = 7
+    ),
+
+    panel.border = element_rect(
+      colour = "black",
+      fill = NA,
+      linewidth = 0.2
+    )
+  ) +
+
+  labs(
+    x = NULL,
+    y = "Transcriptional STAT polarization\nIL6/JAK/STAT3 - IFN"
+  )
+
+p_fig4F <- p_fig4F +
+  ggpubr::stat_pvalue_manual(
+    stats_fig4f_pol,
+    label = "p.label",
+    xmin = "group1",
+    xmax = "group2",
+    y.position = "y.position",
+    tip.length = 0.01,
+    size = 3.2,
+    inherit.aes = FALSE
+  )
+
+p_fig4F
+
+ggsave(
+  file.path(
+    out_dir_figs,
+    paste0(
+      format(Sys.Date(), "%Y%m%d"),
+      "_Fig4F_CosMx_transcriptional_STAT_polarization.pdf"
+    )
+  ),
+  p_fig4F,
+  width = 3.8,
+  height = 3.5
+)
+```

@@ -1,0 +1,1114 @@
+---
+title: "CosMx_cell_typing_v9_refined_QC"
+author: "Evelien Floor"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+# Before we start
+```{r setup, include=FALSE}
+
+library(Seurat)
+library(ggplot2)
+library(patchwork)
+library(dplyr)
+library(SeuratWrappers)
+library(batchelor)
+library(anndata)
+library(jsonlite)
+library(readr)
+library(DESeq2)
+library(VennDiagram)
+library(InSituType)
+library(reshape2)
+library(data.table)
+library(Matrix)
+library(RANN)
+library(forcats)
+library(sf)
+library(tidyr)
+library(RColorBrewer)
+library(fgsea)
+library(scrubletR)
+library(spatstat)
+library(pheatmap)
+library(scran)
+library(reticulate)
+library(ggrepel)
+library(edgeR)
+library(CellChat)
+library(circlize)
+library(GSVA)
+library(ggpubr) 
+library(viridis)
+#library(InSituCor) 
+library(HieraType)
+library(scPearsonPCA)
+
+data_dir <- "/hpc/shared/sign_vercoulen/efloor/CosMx"
+files <- file.path(
+  data_dir,
+  c("seuratObject_TMA037.RDS", "seuratObject_TMA038.RDS")
+)
+out_dir_figs <- "/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/figures/"
+out_dir_files <- "/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/files/"
+
+qc_dir <- file.path(out_dir_figs, "QC")
+dir.create(out_dir_figs, recursive = TRUE, showWarnings = FALSE)
+dir.create(out_dir_files, recursive = TRUE, showWarnings = FALSE)
+dir.create(qc_dir, recursive = TRUE, showWarnings = FALSE)
+
+run_stamp <- format(Sys.time(), "%Y-%m-%d_%H%M%S")
+stamp_name <- function(name) paste0(run_stamp, "_", name)
+rds_file <- function(name) file.path(out_dir_files, stamp_name(name))
+fig_file <- function(name, dir = out_dir_figs) file.path(dir, stamp_name(name))
+qc_fig_file <- function(name) fig_file(name, qc_dir)
+
+save_rds <- function(object, name) {
+  saveRDS(object, file = rds_file(name))
+  saveRDS(object, file = file.path(out_dir_files, name))
+}
+
+use_fastreseg_refined_dataset <- TRUE
+fastreseg_refined_counts_file <- file.path(out_dir_files, "2026-09-16_082759_counts_fastreseg_refined.RDS")
+fastreseg_refined_metadata_file <- file.path(out_dir_files, "2026-09-16_082759_metadata_fastreseg_refined.RDS")
+segmentation_qc_dir <- NULL
+
+get_meta_col <- function(md, nm, default = NA) {
+  if (nm %in% colnames(md)) md[[nm]] else rep(default, nrow(md))
+}
+
+```
+
+# Load FastReseg-refined data
+```{r}
+mem.maxVSize(Inf)
+
+if (!isTRUE(use_fastreseg_refined_dataset)) {
+  stop("V9 is configured for the FastReseg-refined dataset. Set use_fastreseg_refined_dataset <- TRUE.")
+}
+
+message("[V9] Loading FastReseg-refined counts: ", fastreseg_refined_counts_file)
+counts <- readRDS(fastreseg_refined_counts_file)
+message("[V9] Loading FastReseg-refined metadata: ", fastreseg_refined_metadata_file)
+meta_all <- readRDS(fastreseg_refined_metadata_file)
+
+if (!"cell" %in% colnames(meta_all)) {
+  meta_all$cell <- rownames(meta_all)
+}
+meta_all <- as.data.frame(meta_all)
+rownames(meta_all) <- meta_all$cell
+
+common_cells <- intersect(rownames(counts), meta_all$cell)
+if (length(common_cells) == 0) {
+  stop("No overlapping cells between refined counts rownames and refined metadata$cell.")
+}
+counts <- counts[common_cells, , drop = FALSE]
+meta_all <- meta_all[match(common_cells, meta_all$cell), , drop = FALSE]
+stopifnot(identical(rownames(counts), meta_all$cell))
+
+# Use the refined molecule counts for all downstream QC and normalization.
+if ("nCount_RNA_fastreseg" %in% colnames(meta_all)) {
+  meta_all$nCount_RNA_original <- meta_all$nCount_RNA
+  meta_all$nCount_RNA <- meta_all$nCount_RNA_fastreseg
+} else {
+  meta_all$nCount_RNA <- Matrix::rowSums(counts)
+}
+if ("nFeature_RNA_fastreseg" %in% colnames(meta_all)) {
+  meta_all$nFeature_RNA_original <- meta_all$nFeature_RNA
+  meta_all$nFeature_RNA <- meta_all$nFeature_RNA_fastreseg
+} else {
+  meta_all$nFeature_RNA <- Matrix::rowSums(counts > 0)
+}
+
+# FastReseg may create child cell IDs such as c_1_1_1006_g1. Those cells have
+# refined counts but can miss metadata because the original metadata is keyed by
+# the parent ID c_1_1_1006. Inherit missing metadata fields from the parent cell.
+fastreseg_parent_cell <- sub("_g[0-9]+$", "", meta_all$cell)
+fastreseg_child_cell <- fastreseg_parent_cell != meta_all$cell
+parent_idx <- match(fastreseg_parent_cell, meta_all$cell)
+can_inherit_parent <- fastreseg_child_cell & !is.na(parent_idx)
+if (any(can_inherit_parent)) {
+  message(
+    "[V9] FastReseg child/new cell IDs with parent metadata available: ",
+    sum(can_inherit_parent)
+  )
+  inherit_cols <- setdiff(colnames(meta_all), "cell")
+  for (cc in inherit_cols) {
+    missing_here <- can_inherit_parent & is.na(meta_all[[cc]])
+    if (any(missing_here)) {
+      meta_all[[cc]][missing_here] <- meta_all[[cc]][parent_idx[missing_here]]
+    }
+  }
+  meta_all$fastreseg_parent_cell <- fastreseg_parent_cell
+  meta_all$fastreseg_is_child_cell <- fastreseg_child_cell
+}
+if (any(fastreseg_child_cell & is.na(parent_idx))) {
+  message(
+    "[V9] FastReseg child/new cell IDs without parent metadata available: ",
+    sum(fastreseg_child_cell & is.na(parent_idx)),
+    "; these may still be removed if coordinates are missing."
+  )
+}
+
+fastreseg_child_summary <- data.table::data.table(
+  total_cells = length(meta_all$cell),
+  child_cells = sum(fastreseg_child_cell),
+  parent_cells_for_children_present = sum(can_inherit_parent),
+  child_cells_without_parent_present = sum(fastreseg_child_cell & is.na(parent_idx)),
+  unique_parent_ids_for_children = length(unique(fastreseg_parent_cell[fastreseg_child_cell])),
+  parent_ids_with_parent_and_child_present = length(unique(fastreseg_parent_cell[can_inherit_parent]))
+)
+fastreseg_child_suffix_summary <- data.table::as.data.table(table(
+  suffix = sub("^.*(_g[0-9]+)$", "\\1", meta_all$cell[fastreseg_child_cell])
+))
+data.table::setnames(fastreseg_child_suffix_summary, "N", "child_cells")
+message(
+  "[V9] FastReseg child/new cells: ", fastreseg_child_summary$child_cells,
+  "; with parent also present: ", fastreseg_child_summary$parent_cells_for_children_present,
+  "; unique parent IDs represented by children: ", fastreseg_child_summary$unique_parent_ids_for_children
+)
+print(fastreseg_child_summary)
+print(fastreseg_child_suffix_summary)
+data.table::fwrite(
+  fastreseg_child_summary,
+  file.path(out_dir_files, stamp_name("fastreseg_child_cell_summary.csv"))
+)
+data.table::fwrite(
+  fastreseg_child_suffix_summary,
+  file.path(out_dir_files, stamp_name("fastreseg_child_cell_suffix_summary.csv"))
+)
+
+# Keep older QC code happy when optional CosMx metadata columns are absent.
+if (!"sample_id" %in% colnames(meta_all)) meta_all$sample_id <- "sample_unknown"
+if (!"fov" %in% colnames(meta_all)) meta_all$fov <- NA
+if (!"Area" %in% colnames(meta_all) && "Area.um2" %in% colnames(meta_all)) meta_all$Area <- meta_all$Area.um2
+if (!"Area" %in% colnames(meta_all)) meta_all$Area <- NA_real_
+if (!"SplitRatioToLocal" %in% colnames(meta_all)) meta_all$SplitRatioToLocal <- 0
+if (!"nCount_negprobes" %in% colnames(meta_all)) meta_all$nCount_negprobes <- NA_real_
+if (!"PatientID" %in% colnames(meta_all)) meta_all$PatientID <- meta_all$sample_id
+
+xy <- data.frame(
+  x = if ("x_slide_mm" %in% colnames(meta_all)) meta_all$x_slide_mm else meta_all$x_global_px,
+  y = if ("y_slide_mm" %in% colnames(meta_all)) meta_all$y_slide_mm else meta_all$y_global_px,
+  row.names = meta_all$cell
+)
+flag_missing_xy <- !is.finite(xy$x) | !is.finite(xy$y)
+meta_all$flag_missing_xy <- flag_missing_xy
+if (any(flag_missing_xy)) {
+  message(
+    "[V9] Missing/non-finite xy coordinates for ", sum(flag_missing_xy),
+    " cells; these will be removed in combined QC."
+  )
+}
+
+message("[V9] Refined dataset loaded. Cells: ", nrow(counts), "; genes: ", ncol(counts))
+lapply(list(counts_dim = dim(counts), metadata_dim = dim(meta_all), xy_dim = dim(xy)), print)
+
+```
+
+# QC
+## Per-cell QC
+```{r}
+# require sufficient counts per cell 
+hist(log2(meta_all$nCount_RNA), breaks = 100, xlab = "Log2 counts per cell", ylab = "N cells", main = "")
+## cut off the low tail: 
+# - 6000plex: 50 (permissive) or 100 (conservative)
+# - all panels: no more than 5% of cells (permissive) or 10% of cells (conservative)
+count_threshold <- min(200, quantile(meta_all$nCount_RNA, 0.10)) # apply threshold, but don't flag >10% of cells
+abline(v = log2(count_threshold), col = "red")
+flag_cell <- meta_all$nCount_RNA < count_threshold
+legend("topleft", legend = paste0(round(mean(flag_cell) * 100, 1), "% rejected"))
+mean(flag_cell)
+sum(flag_cell == T)
+
+# what's the distribution of areas?
+hist(meta_all$Area, breaks = 100, main = "", xlab = "Cell area (pixels)")
+
+# based on the above, set a threshold well out into the tail:
+area_threshold <- 300
+abline(v = area_threshold, col = "red")
+area_flag <- is.finite(meta_all$Area) & meta_all$Area > area_threshold
+legend("topright", legend = paste0(round(mean(area_flag) * 100, 2), "% rejected"))
+
+# flag cells based on area:
+flag_cell <- flag_cell | area_flag
+mean(flag_cell)
+sum(flag_cell == TRUE)
+
+```
+
+## FOV-border cell QC
+```{r}
+split_ratio_threshold <- 0.5
+has_split_ratio <- "SplitRatioToLocal" %in% colnames(meta_all) &&
+  any(meta_all$SplitRatioToLocal > 0, na.rm = TRUE)
+
+if (has_split_ratio) {
+  flag_border <- with(
+    meta_all,
+    SplitRatioToLocal > 0 & SplitRatioToLocal < split_ratio_threshold
+  )
+
+  p_split <- ggplot(
+    meta_all |>
+      dplyr::filter(SplitRatioToLocal > 0),
+    aes(log2(SplitRatioToLocal))
+  ) +
+    geom_histogram(bins = 100, fill = "steelblue") +
+    geom_vline(
+      xintercept = log2(split_ratio_threshold),
+      color = "darkorange",
+      linetype = "dashed"
+    ) +
+    labs(x = "log2(SplitRatioToLocal)", y = "FOV-border cells") +
+    theme_bw()
+
+  print(p_split)
+  ggsave(
+    qc_fig_file("split_ratio_qc.png"),
+    p_split,
+    width = 7,
+    height = 5
+  )
+} else {
+  flag_border <- rep(FALSE, nrow(meta_all))
+  message("SplitRatioToLocal is unavailable or all zero; FOV-border cell QC was skipped.")
+}
+
+meta_all$flag_border <- flag_border
+mean(flag_border)
+sum(flag_border == TRUE)
+```
+
+## FOV QC
+```{r}
+## preparing resources:
+# source the FOV QC tool:
+source("https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/FOV%20QC%20utils.R")
+# load necessary information for the QC tool: the gene to barcode map:
+allbarcodes <- readRDS(url("https://github.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/raw/Main/_code/FOV%20QC/barcodes_by_panel.RDS"))
+names(allbarcodes)
+# get the barcodes for the panel we want:
+barcodemap <- allbarcodes$Hs_6k    # <------- choose the right map for your panel
+head(barcodemap)
+
+## run the method:
+slide_ids <- unique(meta_all$sample_id[!is.na(meta_all$sample_id)])
+counts <- counts[meta_all$cell, , drop = FALSE]
+
+valid_fov_qc <- !flag_missing_xy &
+  is.finite(xy[, 1]) &
+  is.finite(xy[, 2]) &
+  !is.na(meta_all$fov)
+message(
+  "[V9] FOV QC will use ", sum(valid_fov_qc), "/", nrow(meta_all),
+  " cells with finite xy and FOV IDs."
+)
+
+fovqc_list <- lapply(slide_ids, function(slide) {
+  idx <- meta_all$sample_id == slide & valid_fov_qc
+  if (sum(idx) == 0) {
+    message("[V9] Skipping FOV QC for ", slide, " because no cells have finite xy/FOV.")
+    return(NULL)
+  }
+
+  runFOVQC(
+    counts = counts[idx, , drop = FALSE],
+    xy = data.frame(
+      x = xy[idx, 1],
+      y = xy[idx, 2]
+    ),
+    fov = meta_all$fov[idx],
+    barcodemap = barcodemap
+  )
+})
+
+names(fovqc_list) <- slide_ids
+fovqc_list <- fovqc_list[!vapply(fovqc_list, is.null, logical(1))]
+
+if ("TMA038" %in% names(fovqc_list)) FOVSignalLossSpatialPlot(fovqc_list$TMA038)
+if ("TMA037" %in% names(fovqc_list)) FOVSignalLossSpatialPlot(fovqc_list$TMA037)
+
+# map of flagged FOVs:
+if ("TMA037" %in% names(fovqc_list)) mapFlaggedFOVs(fovqc_list$TMA037)
+if ("TMA038" %in% names(fovqc_list)) mapFlaggedFOVs(fovqc_list$TMA038)
+
+# list FOVs flagged for any reason, for loss of signal, for bias:
+if ("TMA038" %in% names(fovqc_list)) fovqc_list$TMA038$flaggedfovs
+if ("TMA037" %in% names(fovqc_list)) fovqc_list$TMA037$flaggedfovs
+
+# flag cells in flagged FOVs:
+flag_fov <- rep(FALSE, nrow(meta_all))
+
+for (slide in names(fovqc_list)) {
+  idx <- meta_all$sample_id == slide & valid_fov_qc
+  flagged_fovs <- fovqc_list[[slide]]$flaggedfovs
+  flag_fov[idx] <- meta_all$fov[idx] %in% flagged_fovs
+}
+mean(flag_fov)
+sum(flag_fov == TRUE)
+
+# 3. Combined QC
+if (!exists("flag_missing_xy")) flag_missing_xy <- rep(FALSE, nrow(meta_all))
+flag_all <- flag_cell | flag_fov | flag_border | flag_missing_xy
+
+qc_flag_summary <- data.frame(
+  flag = c(
+    "Low counts",
+    "Large area",
+    "V4 cell QC combined",
+    "V4 FOV QC",
+    "FOV-border QC",
+    "Missing xy coordinates",
+    "Removed by combined QC"
+  ),
+  n_cells = c(
+    sum(meta_all$nCount_RNA < count_threshold),
+    sum(area_flag),
+    sum(flag_cell),
+    sum(flag_fov),
+    sum(flag_border),
+    sum(flag_missing_xy),
+    sum(flag_all)
+  ),
+  pct_cells = round(
+    100 * c(
+      mean(meta_all$nCount_RNA < count_threshold),
+      mean(area_flag),
+      mean(flag_cell),
+      mean(flag_fov),
+      mean(flag_border),
+      mean(flag_missing_xy),
+      mean(flag_all)
+    ),
+    2
+  )
+)
+qc_flag_summary
+
+mean(flag_all)
+sum(flag_all == T)
+sum(flag_cell & flag_fov)
+sum(flag_border == TRUE)
+
+```
+## QC plots
+```{r}
+## plot total counts over space:
+xy <- data.frame(
+  x = meta_all$x_slide_mm,
+  y = meta_all$y_slide_mm
+)
+
+for (slide in slide_ids) {
+
+  idx <- meta_all$sample_id == slide
+
+  xy_slide <- xy[idx, , drop = FALSE]
+  ncount_slide <- meta_all$nCount_RNA[idx]
+
+  colvals <- viridis_pal(option = "B")(101)[
+    round(1 + 100 * (
+      log2(pmin(pmax(ncount_slide, 10), 5000)) - log2(10)
+    ) / log2(5000))
+  ]
+
+  png(
+    filename = fig_file(paste0("total_counts_", slide, ".png")),
+    width = 2000,
+    height = 2000,
+    res = 300
+  )
+
+  par(mar = c(0, 0, 2, 0))
+
+  plot(
+    xy_slide,
+    pch = 16,
+    cex = 0.1,
+    asp = 1,
+    col = colvals,
+    main = slide
+  )
+
+  legendvals <- c(10, 100, 1000, 5000)
+
+  legend(
+    "bottomright",
+    pch = 16,
+    col = c(
+      "white",
+      viridis_pal(option = "B")(101)[
+        round(1 + 100 * (
+          log2(legendvals) - log2(10)
+        ) / log2(5000))
+      ]
+    ),
+    legend = c("Total counts:", legendvals)
+  )
+
+  dev.off()
+}
+
+## plot smoothed background over space:
+smooth_by_sample <- function(value, xy, sample_id, k = 50) {
+  out <- rep(NA_real_, length(value))
+
+  for (slide in unique(sample_id)) {
+    idx <- which(
+      sample_id == slide &
+        is.finite(value) &
+        is.finite(xy[, 1]) &
+        is.finite(xy[, 2])
+    )
+
+    if (length(idx) < 3) next
+
+    kk <- min(k, length(idx))
+    nn <- RANN::nn2(as.matrix(xy[idx, , drop = FALSE]), k = kk)$nn.idx
+    out[idx] <- rowMeans(matrix(value[idx][nn], nrow = length(idx)), na.rm = TRUE)
+  }
+
+  out
+}
+
+# Calculate spatially-smoothed and totalcount-normalized background.
+smoothedgbrate <- smooth_by_sample(
+  value = meta_all$nCount_negprobes / meta_all$nCount_RNA,
+  xy = xy,
+  sample_id = meta_all$sample_id,
+  k = 50
+)
+# plot:
+for (slide in slide_ids) {
+
+  idx <- meta_all$sample_id == slide
+
+  xy_slide <- xy[idx, , drop = FALSE]
+  bg_slide <- smoothedgbrate[idx]
+
+  q99 <- quantile(bg_slide, 0.9995, na.rm = TRUE)
+  med <- median(bg_slide, na.rm = TRUE)
+
+  if (!is.finite(q99) || q99 == 0) q99 <- max(bg_slide, na.rm = TRUE)
+  if (!is.finite(q99) || q99 == 0) q99 <- 1
+
+  cols <- viridis_pal(option = "B")(101)[
+    round(1 + 100 * pmin(bg_slide / q99, 1))
+  ]
+
+  png(
+    filename = fig_file(paste0("smoothed_background_", slide, ".png")),
+    width = 2000,
+    height = 2000,
+    res = 300
+  )
+
+  par(mar = c(0, 0, 2, 0))
+
+  plot(
+    xy_slide,
+    pch = 16,
+    cex = 0.1,
+    asp = 1,
+    col = cols,
+    main = slide
+  )
+
+  legendvals <- signif(med * c(0.5, 1, 2, 5, 10), 2)
+
+  legend(
+    "bottomright",
+    pch = 16,
+    col = c(
+      "white",
+      viridis_pal(option = "B")(101)[
+        round(1 + 100 * pmin(legendvals / q99, 1))
+      ]
+    ),
+    legend = c(
+      "Spatially smoothed background:",
+      paste0(c(0.5, 1, 2, 5, 10), "x median")
+    )
+  )
+
+  dev.off()
+}
+
+# plot flagged cells in space:
+for (slide in slide_ids) {
+
+  idx <- meta_all$sample_id == slide
+
+  xy_slide <- xy[idx, , drop = FALSE]
+  flag_slide <- flag_all[idx]
+
+  png(
+    filename = fig_file(paste0("flagged_cells_", slide, ".png")),
+    width = 2000,
+    height = 2000,
+    res = 300
+  )
+
+  par(mar = c(0, 0, 0, 0))
+
+  plot(
+    xy_slide,
+    pch = 16,
+    cex = 0.1,
+    asp = 1,
+    col = c("grey80", "red")[1 + flag_slide],
+    main = slide
+  )
+
+  dev.off()
+}
+
+```
+
+## Removing flagged cells
+```{r}
+# save data with flagged cells removed
+tapply(flag_all, meta_all$sample_id, mean)
+counts <- counts[!flag_all, ]
+metadata <- meta_all[!flag_all, ]
+xy <- xy[!flag_all, ]
+
+# save filtered data objects, to be used in the remainder of the analysis
+save_rds(counts, "counts.RDS")
+save_rds(metadata, "metadata.RDS")
+save_rds(xy, "xy.RDS")
+```
+
+# Normalization
+```{r}
+# normalize counts matrix using efficient sparse matrix calls:
+# (recall our counts matrix has cells in rows and genes in columns)
+scale_row <- mean(metadata$nCount_RNA) / metadata$nCount_RNA
+norm <- counts
+norm@x <- norm@x * scale_row[norm@i + 1L]
+```
+
+# Dimension reduction
+```{r}
+# Make a Seurat object from the FastReseg-refined, QC-filtered counts.
+seu <- Seurat::CreateSeuratObject(
+  counts = Matrix::t(counts),
+  meta.data = metadata
+)
+# For 6k WTX data, use 3000 variable features for a refreshed full QC pass.
+seu <- Seurat::FindVariableFeatures(seu, nfeatures = 3000)
+hvgs <- setdiff(Seurat::VariableFeatures(seu), NA)
+hvgs <- intersect(hvgs, colnames(counts))
+if (length(hvgs) == 0) stop("No HVGs were selected from the refined dataset.")
+save_rds(hvgs, "hvgs.RDS")
+save_rds(seu, "seu.RDS")
+
+ 
+# setwd("/hpc/shared/sign_vercoulen/efloor/CosMx/analysis/files")
+# counts <- readRDS("counts.RDS")
+# metadata <- readRDS("metadata.RDS")
+# xy <- readRDS("xy.RDS")
+# hvgs <- readRDS("hvgs.RDS")
+# seu <- readRDS("seu.RDS")
+# pcaobj <- readRDS("pcaobj.RDS")
+# umapobj <- readRDS("umapobj.RDS")
+# clust <- readRDS("clust.RDS")
+
+# In this example code we assume the metadata has a column "patient" that we wish to treat as a possible batch effect
+if (TRUE) {
+  genefreq_batch <- scPearsonPCA::gene_frequency(
+    x = Matrix::t(counts),
+    obs = metadata[, c("cell", "PatientID")],
+    cellid_colname = "cell",
+    batch_variable = "PatientID")
+  
+  pcaobj <- 
+    sparse_quasipoisson_pca_seurat_batch(
+      Matrix::t(counts[, hvgs]),
+      totalcounts = metadata$nCount_RNA,
+      grate = genefreq_batch[hvgs,],
+      obs = metadata[, c("cell", "PatientID")],
+      batch_variable = "PatientID",
+      cellid_colname = "cell",
+      scale.max = 10,
+      do.scale = TRUE,
+      do.center = TRUE
+    )
+  save_rds(pcaobj, "pcaobj.RDS")
+} else {
+  pcaobj <- readRDS(paste0(out_dir_files, "/pcaobj.RDS"))
+}
+
+## run UMAP:
+if (TRUE) {
+  umapobj <- scPearsonPCA::make_umap(pcaobj)
+  # save the full object: the umap connectivity graph will be useful later on:
+  save_rds(umapobj, "umapobj.RDS")
+} else {
+  umapobj <- readRDS(paste0(out_dir_files, "/umapobj.RDS"))
+}
+
+## plot the UMAP projection, coloring by total counts:
+png(
+  filename = fig_file("UMAP_total_counts.png"),
+  width = 2400,
+  height = 2400,
+  res = 300
+)
+
+par(mar = c(0,0,0,0))
+
+plot(
+  umapobj$ump@cell.embeddings,
+  pch = 16,
+  asp = 1,
+  cex = 0.1,
+  col = scales::alpha(
+    viridis::viridis(101, option = "B")[
+      round(
+        1 + 100 *
+          (log2(pmin(pmax(metadata$nCount_RNA, 10), 5000)) - log2(10)) /
+          log2(5000)
+      )
+    ],
+    0.05
+  )
+)
+
+legendvals <- c(10, 100, 1000, 5000)
+
+legend(
+  "topleft",
+  pch = 16,
+  col = c(
+    "white",
+    viridis::viridis(101, option = "B")[
+      round(1 + 100 * (log2(legendvals) - log2(10)) / log2(5000))
+    ]
+  ),
+  legend = c("Total counts:", legendvals)
+)
+
+dev.off()
+
+```
+
+# Cell typing
+## Unsupervised clustering
+```{r}
+#Louvain clustering
+# use Seurat to run Louvain clustering on the graph from our umap object
+if (TRUE) {
+  seu[["pearsongraph"]] <- Seurat::as.Graph(umapobj$grph) ## nearest neighbors / adjacency matrix used for unsupervised clustering
+  set.seed(0)
+  seu <- Seurat::FindClusters(seu, graph = "pearsongraph", resolution = 1.2)  # choosing a high resolution with the plan to condense afterwards
+  clust <- seu@meta.data$seurat_clusters
+  saveRDS(clust, file = paste0(out_dir_files, "/clust.RDS"))
+} else {
+  clust <- readRDS(paste0(out_dir_files, "/clust.RDS"))
+}
+
+# save to metadata
+metadata$clust <- clust
+
+cellcols <- rep(c(
+  "#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00",
+  "#A65628", "#F781BF", "#999999", "#66C2A5", "#FC8D62",
+  "#8DA0CB", "#E78AC3", "#A6D854", "#FFD92F", "#E5C494",
+  "#B3B3B3", "#1B9E77", "#D95F02", "#7570B3", "#E7298A",
+  "#66A61E", "#E6AB02", "#A6761D", "#666666", "#A6CEE3",
+  "#1F78B4", "#B2DF8A", "#33A02C", "#FB9A99", "#E31A1C",
+  "#FDBF6F", "#FF7F00", "#CAB2D6", "#6A3D9A", "#FFFF99",
+  "#B15928", "#8DD3C7", "#FFFFB3", "#BEBADA", "#FB8072"
+), 3)[1:length(unique(clust))]
+
+# Quick xy and umap plots of clusters to confirm resolution looks right:
+plot(umapobj$ump@cell.embeddings, pch = 16, asp = 1, cex = 0.1, 
+     col = scales::alpha(cellcols[as.numeric(as.factor(clust))], 0.05))
+
+slides <- unique(metadata$sample_id)
+
+for (slide in slides) {
+
+  idx <- metadata$sample_id == slide
+
+  png(
+    file.path(out_dir_figs, paste0("UMAP_clusters_", slide, ".png")),
+    width = 2400,
+    height = 2400,
+    res = 300
+  )
+
+  par(mar = c(0,0,2,0))
+
+  plot(
+    xy[idx, ],
+    pch = 16,
+    asp = 1,
+    cex = 0.1,
+    col = cellcols[as.numeric(as.factor(clust[idx]))],
+    main = slide
+  )
+
+  dev.off()
+}
+
+# Cell type determination following the NanoString WTX guide
+# Website method: unsupervised clusters -> HieraType immune calls -> integrated labels -> marker-gene fallback.
+counts <- counts[metadata$cell, , drop = FALSE]
+if (!exists("hvgs")) hvgs <- readRDS(file.path(out_dir_files, "hvgs.RDS"))
+if (!exists("seu")) seu <- readRDS(file.path(out_dir_files, "seu.RDS"))
+if (!exists("pcaobj")) pcaobj <- readRDS(file.path(out_dir_files, "pcaobj.RDS"))
+if (!exists("umapobj")) umapobj <- readRDS(file.path(out_dir_files, "umapobj.RDS"))
+if (!exists("clust")) clust <- readRDS(file.path(out_dir_files, "clust.RDS"))
+
+cell_totals <- Matrix::rowSums(counts[, hvgs, drop = FALSE])
+keep <- cell_totals > 0
+sum(!keep)
+
+counts <- counts[keep, , drop = FALSE]
+metadata <- metadata[keep, , drop = FALSE]
+xy <- xy[keep, , drop = FALSE]
+
+stopifnot(all(Matrix::rowSums(counts[, hvgs, drop = FALSE]) > 0))
+stopifnot(all(metadata$cell %in% rownames(counts)))
+
+metadata$Leiden <- paste0("C-", as.character(clust[keep]))
+metadata$clust <- metadata$Leiden
+
+# Quick xy and umap plots of the unsupervised clusters.
+plot(umapobj$ump@cell.embeddings[metadata$cell, , drop = FALSE], pch = 16, asp = 1, cex = 0.1,
+     col = scales::alpha(cellcols[as.numeric(as.factor(metadata$Leiden))], 0.05))
+plot(xy, pch = 16, asp = 1, cex = 0.1,
+     col = cellcols[as.numeric(as.factor(metadata$Leiden))])
+
+save_rds(metadata, "metadata_leiden.RDS")
+```
+
+## HieraType cell typing
+```{r}
+# Include all HVGs plus HieraType marker genes, matching the guide's strategy of
+# forcing marker genes into the model even when they are not selected as HVGs.
+markerg <- unlist(lapply(c(
+  HieraType::markerslist_l1,
+  HieraType::markerslist_immune,
+  HieraType::markerslist_tcellmajor,
+  HieraType::markerslist_cd4tminor,
+  HieraType::markerslist_cd8tminor
+), "[[", "predictors"))
+marker_genes <- unique(as.character(markerg))
+hieratype_targets <- intersect(colnames(counts), unique(c(hvgs, marker_genes)))
+ht_counts <- counts[, hieratype_targets, drop = FALSE]
+ht_counts <- as(ht_counts, "CsparseMatrix")
+
+total_counts_per_cell <- Matrix::rowSums(counts)
+total_counts_per_target <- Matrix::colSums(counts)
+target_frequencies <- total_counts_per_target / sum(total_counts_per_target)
+target_frequencies <- target_frequencies[colnames(ht_counts)]
+
+# Assumes this graph is the same nearest-neighbor graph used for clustering.
+sim_graph <- as(umapobj$grph[rownames(ht_counts), rownames(ht_counts)], "CsparseMatrix")
+
+pipeline_io_rna <- HieraType::make_pipeline(
+  markerslists = list(
+    "l1" = HieraType::markerslist_l1,
+    "l2" = HieraType::markerslist_immune,
+    "lt" = HieraType::markerslist_tcellmajor,
+    "lt4minor" = HieraType::markerslist_cd4tminor,
+    "lt8minor" = HieraType::markerslist_cd8tminor
+  ),
+  priors = list(
+    "l2" = "l1",
+    "lt" = "l2",
+    "lt4minor" = "lt",
+    "lt8minor" = "lt"
+  ),
+  priors_category = list(
+    "l2" = "immune",
+    "lt" = "tcell",
+    "lt4minor" = "cd4t",
+    "lt8minor" = "cd8t"
+  )
+)
+
+if (TRUE) {
+  hieratyperes <- HieraType::run_pipeline(
+    pipeline = pipeline_io_rna,
+    counts_matrix = ht_counts,
+    adjacency_matrix = sim_graph,
+    totalcounts = total_counts_per_cell[rownames(ht_counts)],
+    gene_wise_frequency = target_frequencies
+  )
+  save_rds(hieratyperes, "hieratyperes.RDS")
+} else {
+  hieratyperes <- readRDS("hieratyperes.RDS")
+}
+
+get_hieratype_calls <- function(hieratyperes) {
+  calls <- as.data.frame(hieratyperes$post_probs$l1)
+  calls <- calls[, c("cell_ID", "celltype_granular")]
+  colnames(calls) <- c("cell", "hieratype_call")
+
+  # Prefer the most specific downstream immune/T-cell call where HieraType made one.
+  for (level_name in c("l2", "lt", "lt4minor", "lt8minor")) {
+    if (!level_name %in% names(hieratyperes$post_probs)) next
+    level_calls <- as.data.frame(hieratyperes$post_probs[[level_name]])
+    if (!all(c("cell_ID", "celltype_granular") %in% colnames(level_calls))) next
+    idx <- match(level_calls$cell_ID, calls$cell)
+    keep_level <- !is.na(idx) & !is.na(level_calls$celltype_granular) &
+      level_calls$celltype_granular != "unclassified"
+    calls$hieratype_call[idx[keep_level]] <- level_calls$celltype_granular[keep_level]
+  }
+
+  calls
+}
+
+hieratype_calls <- get_hieratype_calls(hieratyperes)
+metadata$hieratype_call <- hieratype_calls$hieratype_call[match(metadata$cell, hieratype_calls$cell)]
+save_rds(metadata, "metadata_hieratype.RDS")
+
+# Marker heatmaps for HieraType calls, useful for checking whether immune labels are coherent.
+indexmarkers <- unique(c(
+  unlist(pipeline_io_rna$markerslists$l2)[grepl("index_marker", names(unlist(pipeline_io_rna$markerslists$l2)))],
+  unlist(pipeline_io_rna$markerslists$lt)[grepl("index_marker", names(unlist(pipeline_io_rna$markerslists$lt)))],
+  unlist(pipeline_io_rna$markerslists$lt4minor)[grepl("index_marker", names(unlist(pipeline_io_rna$markerslists$lt4minor)))],
+  unlist(pipeline_io_rna$markerslists$lt8minor)[grepl("index_marker", names(unlist(pipeline_io_rna$markerslists$lt8minor)))]
+))
+indexmarkers_present <- intersect(indexmarkers, colnames(norm))
+
+if (length(indexmarkers_present) > 1) {
+  fcmetrics <- HieraType::clusterwise_foldchange_metrics(
+    normed = Matrix::t(norm[metadata$cell, indexmarkers_present, drop = FALSE]),
+    metadata = data.frame(cell = metadata$cell, hieratype_call = metadata$hieratype_call),
+    cluster_column = "hieratype_call",
+    cellid_column = "cell"
+  )
+  hm_hier <- HieraType::marker_heatmap(fcmetrics, extras = NULL)
+
+  png(fig_file("hieratype_index_marker_heatmap.png"), width = 12, height = 10, unit = "in", res = 350)
+  print(hm_hier)
+  dev.off()
+}
+```
+
+## Merge HieraType and Leiden labels
+```{r}
+# HieraType's integration keeps confident immune labels and otherwise falls back to
+# the unsupervised Leiden cluster label, as in the NanoString guide.
+cell_type_dt <- metadata[, c("cell", "Leiden", "hieratype_call")]
+cell_type_dt <- cell_type_dt[!is.na(cell_type_dt$hieratype_call), ]
+
+merged <- HieraType::celltype_label_integration(
+  metadata = cell_type_dt,
+  adjacency_mat = sim_graph[cell_type_dt$cell, cell_type_dt$cell],
+  cellid_colname = "cell",
+  supervised_colname = "hieratype_call",
+  unsupervised_colname = "Leiden"
+)
+
+colnames(merged)[colnames(merged) == "celltype"] <- "merged"
+metadata$merged <- merged$merged[match(metadata$cell, merged$cell)]
+metadata$merged[is.na(metadata$merged)] <- metadata$Leiden[is.na(metadata$merged)]
+save_rds(merged, "cell_type_dt.RDS")
+
+# Cells still carrying a Leiden-style label are the marker-gene fallback set.
+remaining_for_marker <- metadata$merged == metadata$Leiden
+bdata_metadata <- metadata[remaining_for_marker, , drop = FALSE]
+
+if (sum(remaining_for_marker) > 0) {
+  marker_metrics_remaining <- HieraType::clusterwise_foldchange_metrics(
+    normed = Matrix::t(norm[bdata_metadata$cell, , drop = FALSE]),
+    metadata = data.frame(cell = bdata_metadata$cell, Leiden = bdata_metadata$Leiden),
+    cluster_column = "Leiden",
+    cellid_column = "cell"
+  )
+  marker_metrics_remaining$prioritystat <-
+    (marker_metrics_remaining$cluster_expr + 0.025) /
+    (marker_metrics_remaining$clusterprime_expr + 0.025)
+
+  marker_table_remaining <- as.data.table(marker_metrics_remaining)[
+    order(cluster, -prioritystat),
+    head(.SD, 25),
+    by = cluster
+  ]
+
+  save_rds(marker_metrics_remaining, "markers_remaining_leiden.RDS")
+  data.table::fwrite(
+    marker_table_remaining,
+    file.path(out_dir_files, "markers_remaining_leiden_top25.csv")
+  )
+}
+
+# Manual labels are now only used for the cells that remain as Leiden clusters after
+# HieraType integration. Update this vector after reviewing markers_remaining_leiden_top25.csv.
+cluster_labels <- c(
+  "C-0"  = "Activated fibroblast / stromal fibroblast",
+  "C-1"  = "Absorptive epithelial cell / colonocyte",
+  "C-2"  = "Ambiguous lymphoid-like / mixed low-specificity cluster",
+  "C-4"  = "Mature absorptive colonocyte",
+  "C-5"  = "IgA plasma cell",
+  "C-6"  = "Goblet cell",
+  "C-7"  = "Plasma cell / IgA-enriched B-lineage cell",
+  "C-8"  = "Stem / transit-amplifying epithelial cell",
+  "C-10" = "Inflammatory/regenerative epithelial cell",
+  "C-11" = "Endothelial cell / vascular cell",
+  "C-12" = "Proliferating epithelial cell",
+  "C-14" = "Smooth muscle cell / myofibroblast",
+  "C-15" = "IgG plasma cell",
+  "C-16" = "Mast cell",
+  "C-18" = "Enteroendocrine cell",
+  "C-20" = "Ambiguous stressed/proliferative or mixed cluster",
+  "C-21" = "Inflammatory myeloid / dendritic-like cell"
+)
+
+metadata$celltype_fine <- as.character(metadata$merged)
+idx_manual <- metadata$celltype_fine %in% names(cluster_labels)
+metadata$celltype_fine[idx_manual] <- cluster_labels[metadata$celltype_fine[idx_manual]]
+metadata$celltype_fine[is.na(metadata$celltype_fine) | metadata$celltype_fine == ""] <- "undetermined"
+
+metadata$celltype_broad <- dplyr::case_when(
+  grepl("plasma", metadata$celltype_fine, ignore.case = TRUE) ~ "Plasma cell",
+  grepl("B cell|bcell", metadata$celltype_fine, ignore.case = TRUE) ~ "B cell",
+  grepl("T cell|tcell|cd4|cd8", metadata$celltype_fine, ignore.case = TRUE) ~ "T cell",
+  grepl("NK", metadata$celltype_fine, ignore.case = TRUE) ~ "NK cell",
+  grepl("macrophage|monocyte|myeloid", metadata$celltype_fine, ignore.case = TRUE) ~ "Myeloid cell",
+  grepl("dendritic", metadata$celltype_fine, ignore.case = TRUE) ~ "Dendritic cell",
+  grepl("mast", metadata$celltype_fine, ignore.case = TRUE) ~ "Mast cell",
+  grepl("neutrophil", metadata$celltype_fine, ignore.case = TRUE) ~ "Neutrophil",
+  grepl("fibroblast", metadata$celltype_fine, ignore.case = TRUE) ~ "Fibroblast",
+  grepl("endothelial", metadata$celltype_fine, ignore.case = TRUE) ~ "Endothelial cell",
+  grepl("smooth muscle", metadata$celltype_fine, ignore.case = TRUE) ~ "Smooth muscle cell",
+  grepl("colonocyte|goblet|epithelial|enteroendocrine|stem|transit", metadata$celltype_fine, ignore.case = TRUE) ~ "Epithelial cell",
+  metadata$celltype_fine == "undetermined" ~ "undetermined",
+  TRUE ~ metadata$celltype_fine
+)
+
+metadata$celltype <- metadata$celltype_fine
+celltype <- metadata$celltype
+clust <- metadata$celltype_fine
+
+save_rds(celltype, "celltype.RDS")
+save_rds(metadata, "metadata_final.RDS")
+
+# Global marker table and heatmap for the final integrated cell types.
+markers <- HieraType::clusterwise_foldchange_metrics(
+  normed = Matrix::t(norm[metadata$cell, , drop = FALSE]),
+  metadata = data.frame(cell = metadata$cell, celltype_fine = metadata$celltype_fine),
+  cluster_column = "celltype_fine",
+  cellid_column = "cell"
+)
+save_rds(markers, "markers_final_celltypes.RDS")
+
+markers$prioritystat <- (markers$cluster_expr + 0.025) / (markers$clusterprime_expr + 0.025)
+markersshort <- as.data.table(markers)[order(cluster, -prioritystat), head(.SD, 5), by = cluster]$gene
+allusefulmarkers <- unique(markersshort)
+
+meanexpression_dt <- data.table::dcast(
+  data.table::as.data.table(markers),
+  gene ~ cluster,
+  value.var = "cluster_expr"
+)
+meanexpression <- as.matrix(meanexpression_dt[, -1])
+rownames(meanexpression) <- meanexpression_dt$gene
+meanexpression <- meanexpression[intersect(rownames(meanexpression), allusefulmarkers), , drop = FALSE]
+
+# Heatmap of final cell type markers.
+dev.off()
+pdf(fig_file("final_celltype_marker_heatmap_tall.pdf"), height = 17, width = 8)
+pheatmap::pheatmap(
+  sweep(meanexpression, 1, pmax(0.1, apply(meanexpression, 1, max)), "/"),
+  col = colorRampPalette(c("white", "darkblue"))(101),
+  fontsize_row = 6
+)
+dev.off()
+
+# UMAP positions for final cell types.
+cellcols <- rep(c(
+  "#E41A1C", "#377EB8", "#4DAF4A", "#984EA3", "#FF7F00",
+  "#A65628", "#F781BF", "#999999", "#66C2A5", "#FC8D62",
+  "#8DA0CB", "#E78AC3", "#A6D854", "#FFD92F", "#E5C494",
+  "#B3B3B3", "#1B9E77", "#D95F02", "#7570B3", "#E7298A",
+  "#66A61E", "#E6AB02", "#A6761D", "#666666", "#A6CEE3",
+  "#1F78B4", "#B2DF8A", "#33A02C", "#FB9A99", "#E31A1C",
+  "#FDBF6F", "#FF7F00", "#CAB2D6", "#6A3D9A", "#FFFF99",
+  "#B15928", "#8DD3C7", "#FFFFB3", "#BEBADA", "#FB8072"
+), 3)[1:length(unique(clust))]
+
+png(fig_file("umap_by_final_celltype.png"), width = 10, height = 15, units = "in", res = 400)
+par(mar = c(0,0,0,0))
+plot(umapobj$ump@cell.embeddings[metadata$cell, , drop = FALSE], pch = 16, asp = 1, cex = 0.1,
+     col = scales::alpha(cellcols[as.numeric(as.factor(clust))], 0.05))
+legend("topleft", pch = 16, legend = levels(as.factor(clust)), col = cellcols[1:length(levels(as.factor(clust)))])
+dev.off()
+
+# XY positions for final cell types.
+for (slide in unique(metadata$sample_id)) {
+  idx_slide <- metadata$sample_id == slide
+  xy_slide <- xy[idx_slide, , drop = FALSE]
+  clust_slide <- clust[idx_slide]
+
+  for (name in unique(clust_slide)) {
+    png(
+      fig_file(paste0("celltype_xy_", slide, "_", make.names(name), ".png")),
+      width = diff(range(xy_slide[, 1])) * 0.5,
+      height = diff(range(xy_slide[, 2])) * 0.5,
+      units = "in",
+      res = 350
+    )
+
+    par(mar = c(0,0,0,0))
+    plot(
+      xy_slide,
+      pch = 16,
+      cex = 0.1,
+      col = scales::alpha(cellcols, 0.3)[as.numeric(as.factor(clust_slide))],
+      xlab = "", ylab = "",
+      xaxt = "n", yaxt = "n"
+    )
+    points(xy_slide[clust_slide == name, , drop = FALSE], pch = 16, cex = 0.1, col = "black")
+    legend("top", legend = paste(slide, "-", name), bty = "n")
+    dev.off()
+  }
+}
+
+## Protein marker check
+protein_cols <- intersect(c("Mean.PanCK", "Mean.CD45", "Mean.CD3"), colnames(metadata))
+
+if (length(protein_cols) > 0 && any(!is.na(as.matrix(metadata[, protein_cols, drop = FALSE])))) {
+  protein_summary <- metadata |>
+    dplyr::select(celltype, dplyr::all_of(protein_cols)) |>
+    tidyr::pivot_longer(
+      -celltype,
+      names_to = "marker",
+      values_to = "mean_intensity"
+    ) |>
+    dplyr::group_by(celltype, marker) |>
+    dplyr::summarise(
+      median_intensity = median(mean_intensity, na.rm = TRUE),
+      pct_positive = round(100 * mean(mean_intensity > 0, na.rm = TRUE), 1),
+      .groups = "drop"
+    )
+
+  protein_summary
+  save_rds(protein_summary, "protein_celltype_summary.RDS")
+
+  p_protein <- ggplot(protein_summary, aes(celltype, median_intensity, fill = marker)) +
+    geom_col(position = "dodge") +
+    coord_flip() +
+    labs(x = NULL, y = "Median protein intensity") +
+    theme_bw()
+
+  print(p_protein)
+  ggsave(
+    fig_file("protein_celltype_check.png"),
+    p_protein,
+    width = 8,
+    height = 6
+  )
+} else {
+  message("Mean.PanCK, Mean.CD45, and Mean.CD3 are unavailable; skipping protein validation.")
+}
+
+```
